@@ -57,11 +57,16 @@ function clearPreview() {
   previewAbort?.abort()
   preview.value = null
 }
+let lastPreviewAt = 0
 async function detectPlayback() {
   const player = video.value
   if (!manager.value || !player || player.paused || player.seeking ||
       player.readyState < 2 || previewBusy.value || !model.value ||
-      analyzing.value || selectedModel.value?.ready === false) return
+      selectedModel.value?.ready === false) return
+  // 离线分析在跑时不禁用实时检测（禁用了播放中就完全没有框），改为降频，
+  // 避免两个推理线程抢 CPU；后台分析占锁时后端会回 429，这里静默跳过。
+  if (analyzing.value && Date.now() - lastPreviewAt < 1200) return
+  lastPreviewAt = Date.now()
   const epoch = previewEpoch
   const id = taskId.value
   const controller = new AbortController()
