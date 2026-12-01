@@ -79,10 +79,11 @@ onMounted(() => {
   }
 })
 
+// heatmapTargets 每次计算都返回新数组，无需 deep 遍历（逐帧推理下 deep 开销明显）
 watch(() => props.targets, (targets) => {
   if (props.showHeatLayer === false) return
   updateHeatLayer(targets)
-}, { deep: true })
+})
 
 watch(() => props.center, (center) => {
   mapInstance.value?.setView(center, mapInstance.value.getZoom(), { animate: false })

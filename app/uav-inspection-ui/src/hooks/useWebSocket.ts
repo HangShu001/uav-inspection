@@ -14,6 +14,8 @@ export function useInferenceSocket() {
 
   // 错误信息
   const error = ref<string | null>(null);
+  // 服务端下发的业务错误（如推理依赖/模型缺失的 503），供页面明确提示
+  const serverError = ref<string | null>(null);
 
   // 重连相关状态
   let reconnectTimer: number | null = null;
@@ -115,6 +117,7 @@ export function useInferenceSocket() {
     currentTaskId = taskId;
     messageCallback = onMessage;
     reconnectAttempts = 0;
+    serverError.value = null;
 
     doConnect();
   };
@@ -154,10 +157,20 @@ export function useInferenceSocket() {
 
       socket.value.onmessage = (event) => {
         try {
-          const data: WSFrameMessage = JSON.parse(event.data);
+          const data = JSON.parse(event.data);
+          // 服务端业务错误帧（如 {code:503, error:...}）：明确暴露，不再静默丢弃
+          if (data && typeof data.code === 'number' && data.code >= 400) {
+            const detail = typeof data.error === 'string' && data.error.trim()
+              ? data.error
+              : `服务返回错误 ${data.code}`;
+            serverError.value = detail;
+            error.value = detail;
+            console.error('[WebSocket] 服务端错误:', detail);
+            return;
+          }
           // 过滤心跳响应
           if (data.taskId && messageCallback) {
-            messageCallback(data);
+            messageCallback(data as WSFrameMessage);
           }
         } catch (e) {
           console.error('[WebSocket] 数据解析错误:', e);
@@ -219,6 +232,7 @@ export function useInferenceSocket() {
     socket,
     isConnected,
     error,
+    serverError,
     connect,
     disconnect,
   };
