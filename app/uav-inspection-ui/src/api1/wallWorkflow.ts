@@ -75,7 +75,7 @@ export interface FrameDetectionResult {
   inference_ms: number
 }
 
-export interface ModelOption { id: string; name: string; ready?: boolean; reason?: string }
+export interface ModelOption { id: string; name: string; detail?: string; ready?: boolean; reason?: string }
 
 async function api<T>(path: string, method = 'GET', data?: unknown, signal?: AbortSignal) {
   const config = {

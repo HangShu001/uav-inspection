@@ -649,7 +649,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                 <details v-else class="detection-settings">
                   <summary class="cursor-pointer font-semibold"><SlidersHorizontal :size="15" class="mr-1 inline-block align-[-2px]" />检测设置</summary>
                   <div class="mt-2 grid gap-2 sm:grid-cols-2">
-                    <label>检测模型<select v-model="model" class="field"><option value="" disabled>请选择模型</option><option v-for="option in models" :key="option.id" :value="option.id">{{ option.name }}</option></select></label>
+                    <label>检测模型<select v-model="model" class="field"><option value="" disabled>请选择模型</option><option v-for="option in models" :key="option.id" :value="option.id">{{ option.name }}{{ option.detail ? ' · ' + option.detail : '' }}</option></select></label>
                     <label>检测范围<select v-model="mode" class="field"><option value="sample">快速分析</option><option value="all">逐帧分析</option></select></label>
                     <label>检测灵敏度 {{ Math.round(sensitivity * 100) }}%
                       <input v-model.number="sensitivity" type="range" min="0.05" max="0.95" step="0.01" class="mt-1 block w-full accent-teal-700" />
