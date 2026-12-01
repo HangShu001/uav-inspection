@@ -73,7 +73,7 @@ async function detectPlayback() {
       selectedModel.value?.ready === false) return
   // 离线分析在跑时不禁用实时检测（禁用了播放中就完全没有框），改为降频，
   // 避免两个推理线程抢 CPU；后台分析占锁时后端会回 429，这里静默跳过。
-  if (analyzing.value && Date.now() - lastPreviewAt < 1200) return
+  if (analyzing.value && Date.now() - lastPreviewAt < 600) return
   lastPreviewAt = Date.now()
   const epoch = previewEpoch
   const id = taskId.value
@@ -381,7 +381,7 @@ onMounted(async () => {
   pollTimer = window.setInterval(() => {
     if (taskId.value && !busy.value) void refresh().catch(() => {})
   }, 3000)
-  previewTimer = window.setInterval(() => { void detectPlayback() }, 500)
+  previewTimer = window.setInterval(() => { void detectPlayback() }, 250)
 })
 onUnmounted(() => {
   stopped = true
@@ -628,7 +628,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
               <video :key="current.task.id" ref="video" :src="current.task.video_url" controls playsinline preload="metadata"
                 class="workspace-video"
                 @timeupdate="videoTime = video?.currentTime || 0" @seeking="clearPreview" @seeked="onSeeked" @pause="clearPreview" @play="detectPlayback" @error="videoError = true; clearPreview()" />
-              <WallDetectionOverlay v-if="preview" :frame="preview" />
+              <WallDetectionOverlay :frame="preview" />
             </div>
             <div class="footage-controls">
               <div v-if="manager" class="control-row">
