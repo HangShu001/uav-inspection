@@ -80,6 +80,7 @@ async function detectPlayback() {
     if (!stopped && epoch === previewEpoch) {
       preview.value = result
       previewError.value = ''
+      accumulateLive(result)
     }
   } catch (failure) {
     if (controller.signal.aborted || stopped || epoch !== previewEpoch) return
@@ -93,7 +94,7 @@ async function detectPlayback() {
 }
 // 实时抽帧检测为默认行为：由 @play 事件与 previewTimer 持续驱动，无需开关。
 const sensitivity = ref(0.75)
-watch([model, taskId, sensitivity], () => { clearPreview(); previewError.value = '' })
+watch([model, taskId, sensitivity], () => { clearPreview(); previewError.value = ''; resetLiveCounts() })
 const iou = ref(0.45)
 const mode = ref<'sample' | 'all'>('sample')
 const tab = ref<'findings' | 'orders'>('findings')
@@ -136,6 +137,72 @@ const kindCounts = computed(() => {
   }
   return normalizeKindCounts(counts)
 })
+
+// 播放中的实时累加：同一处缺陷会在连续帧里反复被检出，这里做简化跟踪去重，
+// 否则每 500 ms 累加一次，10 秒就能把 3 处刷成 60 处。
+const LIVE_TRACK_TTL = 16          // 抽帧约 500 ms 一次，16 帧≈8 秒内视为同一目标
+const liveCounts = ref<Record<string, number>>({ Crack: 0, Seepage: 0, TileSpalling: 0, Hollowing: 0 })
+let liveTracks: { name: string; cx: number; cy: number; w: number; h: number; bbox: number[]; lastFrame: number }[] = []
+let liveFrame = 0
+
+function resetLiveCounts() {
+  liveTracks = []
+  liveFrame = 0
+  liveCounts.value = { Crack: 0, Seepage: 0, TileSpalling: 0, Hollowing: 0 }
+}
+
+function boxMetrics(bbox: number[]) {
+  const [x1, y1, x2, y2] = bbox
+  const w = Math.max(1, x2 - x1)
+  const h = Math.max(1, y2 - y1)
+  return { cx: x1 + w / 2, cy: y1 + h / 2, w, h }
+}
+
+function boxIou(a: number[], b: number[]) {
+  const [ax1, ay1, ax2, ay2] = a
+  const [bx1, by1, bx2, by2] = b
+  const iw = Math.max(0, Math.min(ax2, bx2) - Math.max(ax1, bx1))
+  const ih = Math.max(0, Math.min(ay2, by2) - Math.max(ay1, by1))
+  const inter = iw * ih
+  if (!inter) return 0
+  const union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+  return union > 0 ? inter / union : 0
+}
+
+function accumulateLive(frame: FrameDetectionResult) {
+  liveFrame += 1
+  liveTracks = liveTracks.filter(track => liveFrame - track.lastFrame <= LIVE_TRACK_TTL)
+  const used = new Set<number>()
+  const detections = (frame.detections ?? []).filter(det =>
+    det.bbox.length === 4 && det.bbox.every(Number.isFinite))
+  for (const det of [...detections].sort((a, b) => (b.conf ?? 0) - (a.conf ?? 0))) {
+    const m = boxMetrics(det.bbox)
+    let bestIndex = -1
+    let bestScore = -Infinity
+    liveTracks.forEach((track, index) => {
+      if (track.name !== det.name || used.has(index)) return
+      const iou = boxIou(det.bbox, track.bbox)
+      const centerDist = Math.hypot(m.cx - track.cx, m.cy - track.cy)
+      const sizeRef = Math.max(18, m.w, m.h, track.w, track.h)
+      // 同一目标判据：框重叠或中心足够近（框会随镜头轻微漂移）
+      if (iou < 0.12 && centerDist > sizeRef * 0.85) return
+      const score = iou * 3 - centerDist / sizeRef - (liveFrame - track.lastFrame) * 0.02
+      if (score > bestScore) { bestScore = score; bestIndex = index }
+    })
+    if (bestIndex >= 0) {
+      used.add(bestIndex)
+      liveTracks[bestIndex] = { name: det.name, ...m, bbox: det.bbox, lastFrame: liveFrame }
+    } else {
+      liveTracks.push({ name: det.name, ...m, bbox: det.bbox, lastFrame: liveFrame })
+      liveCounts.value[det.name] = (liveCounts.value[det.name] || 0) + 1
+    }
+  }
+}
+
+const liveTotal = computed(() => Object.values(liveCounts.value).reduce((sum, value) => sum + value, 0))
+// 播过就有实时数，没播过则退回巡检记录，避免打开任务时四条全是 0 看不出所以然
+const barCounts = computed(() => liveTotal.value > 0 ? liveCounts.value : kindCounts.value)
+const barHint = computed(() => liveTotal.value > 0 ? '播放中实时累加' : '按巡检记录统计')
 const telemetry = computed(() => {
   const at = videoTime.value - (current.value?.task.offset || 0)
   const frame = findTelemetry(frames.value, at)
@@ -567,7 +634,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
             </div>
 
             <section ref="reviewPanel" class="review-panel">
-              <WallKindBar :counts="kindCounts" title="缺陷类别分布" hint="按巡检记录统计" class="kind-bar-slot" />
+              <WallKindBar :counts="barCounts" :title="'缺陷类别分布'" :hint="barHint" class="kind-bar-slot" />
               <div class="review-head">
                 <div class="review-nav">
                   <button :aria-pressed="tab === 'findings'" @click="tab = 'findings'; findingView = 'list'"><ListChecks :size="17" /> 巡检记录</button>
