@@ -124,7 +124,6 @@ const assistantReply = ref('我可以帮你找待复核记录、跳到指定时�
 const draftPreview = ref(false)
 const clearConfirm = ref(false)
 const findingView = ref<'list' | 'detail'>('list')
-const reviewPanel = ref<HTMLElement>()
 
 const labels: Record<FindingState, string> = { pending: '待复核', confirmed: '已确认', dismissed: '已排除', merged: '已合并' }
 const orderLabels = { draft: '草稿', assigned: '待接单', in_progress: '维修中', review: '待验收', completed: '已完成', cancelled: '已取消' }
@@ -296,6 +295,17 @@ async function refreshModels() {
   modelUploadHint.value = data.upload_hint || ''
   if (!models.value.some(item => item.id === model.value)) model.value = models.value.find(item => item.ready !== false)?.id || models.value[0]?.id || ''
 }
+// 点「开始检测」的语义是「我要看检测过程」，所以起分析的同时把视频播起来；
+// 浏览器若因自动播放策略拒绝，静默忽略，不影响分析本身。
+async function startDetection() {
+  await wallWorkflow.run(taskId.value, model.value, sensitivity.value, mode.value, iou.value)
+  await refresh()
+  try {
+    await video.value?.play()
+  } catch {
+    /* 自动播放被浏览器拦截时保持暂停，用户手动点播放即可 */
+  }
+}
 async function act(operation: () => Promise<void>, success?: string) {
   if (busy.value) return
   busy.value = true
@@ -427,11 +437,12 @@ function saveOffset(value: number) {
     await refresh()
   }, '字幕时间已调整。')
 }
-function seek(seconds: number) {
+// scroll=false 时只改播放位置，不把页面滚到视频——弹窗里点记录不该带动背后的页面
+function seek(seconds: number, scroll = true) {
   if (!video.value) return
   video.value.currentTime = seconds
   videoTime.value = seconds
-  video.value.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  if (scroll) video.value.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 }
 function openFinding(finding: Finding) {
   findingId.value = finding.id
@@ -439,7 +450,7 @@ function openFinding(finding: Finding) {
   note.value = finding.note
   kind.value = finding.kind || 'TileSpalling'
   findingView.value = 'detail'
-  seek(finding.evidence_time)
+  seek(finding.evidence_time, !recordModal.value)
 }
 function review(finding: Finding, state: FindingState) {
   void act(async () => {
@@ -493,11 +504,23 @@ function orderPhoto(kind: 'before' | 'after', file: File) {
     await refresh()
   }, '照片已保存。')
 }
-function changeFilter(value: typeof filter.value, reveal = false) {
+const recordModal = ref(false)
+// 记录列表移进弹窗：点顶部卡片或右侧入口都走这里，不再滚动整页去找面板
+function openRecords(value: typeof filter.value = 'all') {
   filter.value = value
   tab.value = 'findings'
   findingView.value = 'list'
-  if (reveal) reviewPanel.value?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  findingPage.value = 0
+  recordModal.value = true
+}
+function changeFilter(value: typeof filter.value, reveal = false) {
+  if (reveal) {
+    openRecords(value)
+    return
+  }
+  filter.value = value
+  tab.value = 'findings'
+  findingView.value = 'list'
 }
 async function ask(text = prompt.value, useProvider = true): Promise<void> {
   if (!text.trim()) return
@@ -641,7 +664,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                   </form>
                 </details>
                 <button v-if="!analyzing" class="primary" :disabled="busy || !model || selectedModel?.ready === false"
-                  @click="act(async () => { await wallWorkflow.run(taskId, model, sensitivity, mode, iou); await refresh() }, '分析已开始，可继续查看视频。')">开始检测</button>
+                  @click="act(startDetection, '分析已开始，视频已开始播放。')">开始检测</button>
                 <p v-if="!model" class="text-slate-600">开始检测前，请在检测设置中添加模型。</p>
               </div>
             </div>
@@ -661,31 +684,92 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
               </dl>
             </div>
 
-            <section ref="reviewPanel" class="review-panel">
-              <WallKindBar :counts="barCounts" title="缺陷类别分布" :hint="barHint" class="kind-bar-slot">
-                <template #tools>
-                  <div class="kind-toggle" role="group" aria-label="统计口径">
-                    <button type="button" :class="{ active: barMode === 'live' }" :disabled="liveTotal === 0"
-                      :title="liveTotal === 0 ? '播放视频后开始累计' : '本次播放累计'"
-                      @click="barMode = 'live'">实时 {{ liveTotal }}</button>
-                    <button type="button" :class="{ active: barMode === 'record' }" title="离线分析结果"
-                      @click="barMode = 'record'">记录 {{ recordTotal }}</button>
-                  </div>
-                  <button v-if="barMode === 'live' && liveTotal > 0" type="button" class="kind-reset"
-                    title="清零后重新累计" @click="resetLiveCounts">重置</button>
-                </template>
-              </WallKindBar>
-              <div class="review-head">
-                <div class="review-nav">
-                  <button :aria-pressed="tab === 'findings'" @click="tab = 'findings'; findingView = 'list'"><ListChecks :size="17" /> 巡检记录</button>
-                  <button :aria-pressed="tab === 'orders'" @click="tab = 'orders'; orderId = ''"><Wrench :size="17" /> 维修工单</button>
+            <WallKindBar :counts="barCounts" title="缺陷类别分布" :hint="barHint" class="kind-bar-slot">
+              <template #tools>
+                <div class="kind-toggle" role="group" aria-label="统计口径">
+                  <button type="button" :class="{ active: barMode === 'live' }" :disabled="liveTotal === 0"
+                    :title="liveTotal === 0 ? '播放视频后开始累计' : '本次播放累计'"
+                    @click="barMode = 'live'">实时 {{ liveTotal }}</button>
+                  <button type="button" :class="{ active: barMode === 'record' }" title="离线分析结果"
+                    @click="barMode = 'record'">记录 {{ recordTotal }}</button>
                 </div>
-                <div v-if="manager" class="review-actions">
-                  <a class="button" :href="webPath('/api/v1/wall/workflow/tasks/' + taskId + '/export')"><FileDown :size="16" /> 导出明细</a>
-                  <a class="button" :href="webPath('/api/v1/wall/workflow/tasks/' + taskId + '/report')"><FileDown :size="16" /> 导出报告</a>
-                </div>
-              </div>
-              <div class="review-body">
+                <button v-if="barMode === 'live' && liveTotal > 0" type="button" class="kind-reset"
+                  title="清零后重新累计" @click="resetLiveCounts">重置</button>
+              </template>
+            </WallKindBar>
+            <button type="button" class="records-entry" @click="openRecords('all')">
+              <ListChecks :size="16" />
+              <span class="records-entry__text">巡检记录 · 维修工单</span>
+              <span class="records-entry__count">{{ current.findings.length }} 条</span>
+              <span class="records-entry__arrow">查看明细 ›</span>
+            </button>
+          </section>
+        </div>
+      </template>
+    </main>
+
+    <div v-if="showUpload" class="modal-layer" @click.self="showUpload = false">
+      <section class="modal-card" role="dialog" aria-modal="true" aria-label="上传巡检视频">
+        <div class="modal-head"><h2>上传巡检视频</h2><button type="button" class="icon-button" aria-label="关闭" @click="showUpload = false"><X :size="18" /></button></div>
+        <form class="upload-form" @submit.prevent="submitUpload">
+          <label>任务名称<input v-model.trim="name" class="field" maxlength="120" required :disabled="busy" /></label>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label>楼栋<input v-model.trim="building" class="field" maxlength="100" placeholder="例如 2 号楼" required :disabled="busy" /></label>
+            <label>立面<input v-model.trim="facade" class="field" maxlength="60" placeholder="例如 北立面" required :disabled="busy" /></label>
+          </div>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label>视频<input type="file" accept=".mp4,.mov,.avi,.mkv,.webm" class="field" :disabled="busy" @change="source = file($event); progress = null" /></label>
+            <label>对应 SRT（可稍后添加）<input type="file" accept=".srt" class="field" :disabled="busy" @change="initialSubtitle = file($event)" /></label>
+          </div>
+          <div class="actions">
+            <button type="submit" class="primary" :disabled="busy || !source">{{ progress !== null && !busy ? '继续上传' : '开始上传' }}</button>
+            <button v-if="uploadAbort" type="button" class="button" @click="uploadAbort?.abort()">暂停</button>
+            <button type="button" class="button" @click="showUpload = false">取消</button>
+          </div>
+          <p v-if="progress !== null" role="status">视频上传 {{ progress }}%{{ progress === 100 && busy ? '，正在检查视频' : '' }}</p>
+        </form>
+      </section>
+    </div>
+
+    <div v-if="assistantOpen" class="modal-layer" @click.self="assistantOpen = false">
+      <section class="modal-card modal-card--assistant" role="dialog" aria-modal="true" aria-label="巡检助手">
+        <div class="modal-head"><h2>巡检助手</h2><button type="button" class="icon-button" aria-label="关闭" @click="assistantOpen = false"><X :size="18" /></button></div>
+        <p class="assistant-reply" role="status">{{ assistantReply }}</p>
+        <div class="mt-3 flex flex-wrap gap-2">
+          <button v-for="question in ['怎么上传字幕', '查看待复核记录', '生成工单']" :key="question" class="button" @click="ask(question)">{{ question }}</button>
+        </div>
+        <form class="assistant-form" @submit.prevent="ask()">
+          <label class="flex-1 text-sm">输入问题或操作<input v-model="prompt" class="field" maxlength="250" placeholder="例如 跳到 02:15" /></label>
+          <button class="primary">发送</button>
+        </form>
+      </section>
+    </div>
+
+    <div v-if="clearConfirm" class="modal-layer" @click.self="clearConfirm = false">
+      <section class="modal-card modal-card--confirm" role="alertdialog" aria-modal="true" aria-label="确认清空巡检记录">
+        <div class="modal-head"><h2>清空全部巡检记录</h2><button type="button" class="icon-button" aria-label="关闭" @click="clearConfirm = false"><X :size="18" /></button></div>
+        <p>将删除本任务全部 {{ current?.findings.length ?? 0 }} 条巡检记录及对应截图，并解除与维修工单的关联；工单本身保留。此操作不可恢复。</p>
+        <div class="modal-actions">
+          <button type="button" class="button button--danger" :disabled="busy" @click="clearAllFindings">确认清空</button>
+          <button type="button" class="button" :disabled="busy" @click="clearConfirm = false">取消</button>
+        </div>
+      </section>
+    </div>
+
+    <div v-if="recordModal" class="modal-layer" @click.self="recordModal = false">
+      <section v-if="current" class="modal-card record-modal" role="dialog" aria-modal="true" aria-label="巡检记录与维修工单">
+        <header class="record-modal__head">
+          <div class="review-nav">
+            <button :aria-pressed="tab === 'findings'" @click="tab = 'findings'; findingView = 'list'"><ListChecks :size="17" /> 巡检记录</button>
+            <button :aria-pressed="tab === 'orders'" @click="tab = 'orders'; orderId = ''"><Wrench :size="17" /> 维修工单</button>
+          </div>
+          <div v-if="manager" class="review-actions">
+            <a class="button" :href="webPath('/api/v1/wall/workflow/tasks/' + taskId + '/export')"><FileDown :size="16" /> 导出明细</a>
+            <a class="button" :href="webPath('/api/v1/wall/workflow/tasks/' + taskId + '/report')"><FileDown :size="16" /> 导出报告</a>
+          </div>
+          <button type="button" class="record-modal__close" aria-label="关闭" @click="recordModal = false"><X :size="18" /></button>
+        </header>
+              <div class="review-body record-modal__body">
                 <template v-if="tab === 'findings'">
                   <div class="review-tools">
                     <label>筛选<select v-model="filter" class="field">
@@ -752,57 +836,6 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                   </ul>
                 </template>
               </div>
-            </section>
-          </section>
-        </div>
-      </template>
-    </main>
-
-    <div v-if="showUpload" class="modal-layer" @click.self="showUpload = false">
-      <section class="modal-card" role="dialog" aria-modal="true" aria-label="上传巡检视频">
-        <div class="modal-head"><h2>上传巡检视频</h2><button type="button" class="icon-button" aria-label="关闭" @click="showUpload = false"><X :size="18" /></button></div>
-        <form class="upload-form" @submit.prevent="submitUpload">
-          <label>任务名称<input v-model.trim="name" class="field" maxlength="120" required :disabled="busy" /></label>
-          <div class="grid gap-3 sm:grid-cols-2">
-            <label>楼栋<input v-model.trim="building" class="field" maxlength="100" placeholder="例如 2 号楼" required :disabled="busy" /></label>
-            <label>立面<input v-model.trim="facade" class="field" maxlength="60" placeholder="例如 北立面" required :disabled="busy" /></label>
-          </div>
-          <div class="grid gap-3 sm:grid-cols-2">
-            <label>视频<input type="file" accept=".mp4,.mov,.avi,.mkv,.webm" class="field" :disabled="busy" @change="source = file($event); progress = null" /></label>
-            <label>对应 SRT（可稍后添加）<input type="file" accept=".srt" class="field" :disabled="busy" @change="initialSubtitle = file($event)" /></label>
-          </div>
-          <div class="actions">
-            <button type="submit" class="primary" :disabled="busy || !source">{{ progress !== null && !busy ? '继续上传' : '开始上传' }}</button>
-            <button v-if="uploadAbort" type="button" class="button" @click="uploadAbort?.abort()">暂停</button>
-            <button type="button" class="button" @click="showUpload = false">取消</button>
-          </div>
-          <p v-if="progress !== null" role="status">视频上传 {{ progress }}%{{ progress === 100 && busy ? '，正在检查视频' : '' }}</p>
-        </form>
-      </section>
-    </div>
-
-    <div v-if="assistantOpen" class="modal-layer" @click.self="assistantOpen = false">
-      <section class="modal-card modal-card--assistant" role="dialog" aria-modal="true" aria-label="巡检助手">
-        <div class="modal-head"><h2>巡检助手</h2><button type="button" class="icon-button" aria-label="关闭" @click="assistantOpen = false"><X :size="18" /></button></div>
-        <p class="assistant-reply" role="status">{{ assistantReply }}</p>
-        <div class="mt-3 flex flex-wrap gap-2">
-          <button v-for="question in ['怎么上传字幕', '查看待复核记录', '生成工单']" :key="question" class="button" @click="ask(question)">{{ question }}</button>
-        </div>
-        <form class="assistant-form" @submit.prevent="ask()">
-          <label class="flex-1 text-sm">输入问题或操作<input v-model="prompt" class="field" maxlength="250" placeholder="例如 跳到 02:15" /></label>
-          <button class="primary">发送</button>
-        </form>
-      </section>
-    </div>
-
-    <div v-if="clearConfirm" class="modal-layer" @click.self="clearConfirm = false">
-      <section class="modal-card modal-card--confirm" role="alertdialog" aria-modal="true" aria-label="确认清空巡检记录">
-        <div class="modal-head"><h2>清空全部巡检记录</h2><button type="button" class="icon-button" aria-label="关闭" @click="clearConfirm = false"><X :size="18" /></button></div>
-        <p>将删除本任务全部 {{ current?.findings.length ?? 0 }} 条巡检记录及对应截图，并解除与维修工单的关联；工单本身保留。此操作不可恢复。</p>
-        <div class="modal-actions">
-          <button type="button" class="button button--danger" :disabled="busy" @click="clearAllFindings">确认清空</button>
-          <button type="button" class="button" :disabled="busy" @click="clearConfirm = false">取消</button>
-        </div>
       </section>
     </div>
   </div>
@@ -884,6 +917,16 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
 .detail-head { display: flex; align-items: center; margin-bottom: .45rem; }
 .finding-detail img { max-height: 200px; }
 .modal-layer { position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center; justify-content: center; padding: 1.5rem; background: #0b1f2e78; }
+.records-entry { flex: 0 0 auto; display: flex; align-items: center; gap: .4rem; margin-top: .5rem; padding: .5rem .6rem; border: 1px solid var(--wall-line); border-radius: 8px; background: #fff; font-size: .8125rem; color: var(--wall-ink); cursor: pointer; }
+.records-entry:hover { border-color: #94a3b8; background: #f8fafc; }
+.records-entry__count { margin-left: auto; font-weight: 700; }
+.records-entry__arrow { color: #0f766e; font-size: .75rem; }
+.record-modal { width: min(940px, 100%); height: min(80vh, 80dvh); display: flex; flex-direction: column; overflow: hidden; }
+.record-modal__head { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding-bottom: .55rem; border-bottom: 1px solid var(--wall-line); }
+.record-modal__head .review-actions { margin-left: auto; display: flex; gap: .35rem; }
+.record-modal__close { border: 0; background: none; padding: 2px; color: #64748b; cursor: pointer; }
+.record-modal__close:hover { color: #0f172a; }
+.record-modal__body { flex: 1; min-height: 0; overflow: hidden; padding-top: .55rem; }
 .modal-card { width: min(760px, 100%); max-height: 80vh; max-height: 80dvh; overflow-y: auto; border-radius: 14px; background: #fff; padding: 1.25rem; box-shadow: 0 18px 48px #0b1f2e40; }
 .modal-card--assistant { width: min(560px, 100%); }
 .modal-card--confirm { width: min(440px, 100%); }
