@@ -5,9 +5,11 @@ import { useRoute } from 'vue-router'
 import WallWorkspaceHeader from '../components/wall/WallWorkspaceHeader.vue'
 import '../components/wall/wallWorkspace.css'
 import WallDetectionOverlay from '../components/wall/WallDetectionOverlay.vue'
+import WallKindBar from '../components/wall/WallKindBar.vue'
 import WallLocationMap from '../components/wall/WallLocationMap.vue'
 import WallWorkOrder from '../components/wall/WallWorkOrder.vue'
 import { findTelemetry, parseSrt, type TelemetryFrame } from '../utils/srtParser'
+import { normalizeKindCounts } from '../utils/wallKinds'
 import { webPath } from '../utils/webroot'
 import { uploadInspection, wallError, wallWorkflow, type CountKey, type Finding, type FindingState, type FrameDetectionResult,
   type ModelOption, type OrderAction, type Task, type TaskDetail } from '../api1/wallWorkflow'
@@ -125,6 +127,15 @@ const analyzing = computed(() => run.value?.state === 'running' || run.value?.st
 const currentFinding = computed(() => current.value?.findings.find(item => item.id === findingId.value))
 const order = computed(() => current.value?.orders.find(item => item.id === orderId.value))
 const manager = computed(() => current.value?.can_manage ?? false)
+// 类别分布按巡检记录统计，排除已排除/已合并的记录，口径与下方日志列表一致。
+const kindCounts = computed(() => {
+  const counts: Record<string, number> = {}
+  for (const finding of current.value?.findings ?? []) {
+    if (finding.state === 'dismissed' || finding.state === 'merged') continue
+    counts[finding.kind] = (counts[finding.kind] || 0) + 1
+  }
+  return normalizeKindCounts(counts)
+})
 const telemetry = computed(() => {
   const at = videoTime.value - (current.value?.task.offset || 0)
   const frame = findTelemetry(frames.value, at)
@@ -556,6 +567,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
             </div>
 
             <section ref="reviewPanel" class="review-panel">
+              <WallKindBar :counts="kindCounts" title="缺陷类别分布" hint="按巡检记录统计" class="kind-bar-slot" />
               <div class="review-head">
                 <div class="review-nav">
                   <button :aria-pressed="tab === 'findings'" @click="tab = 'findings'; findingView = 'list'"><ListChecks :size="17" /> 巡检记录</button>
@@ -713,6 +725,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
   gap: .65rem;
 }
 .workspace-footage, .workspace-rail { min-width: 0; min-height: 0; padding: .6rem .75rem; display: flex; flex-direction: column; overflow: hidden; }
+.kind-bar-slot { flex: 0 0 auto; margin-bottom: .5rem; }
 .footage-head { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem; margin-bottom: .45rem; }
 .video-frame { flex: 1; min-width: 0; min-height: 250px; overflow: hidden; border-radius: 8px; background: #0b1624; }
 .workspace-video { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; }

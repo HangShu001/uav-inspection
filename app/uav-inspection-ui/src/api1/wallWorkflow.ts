@@ -69,7 +69,7 @@ export interface TaskDetail {
 
 export interface FrameDetectionResult {
   boxes: number[][]
-  detections?: { bbox: number[]; name: string; label: string }[]
+  detections?: { bbox: number[]; name: string; label: string; cn?: string; conf?: number }[]
   width: number
   height: number
   inference_ms: number

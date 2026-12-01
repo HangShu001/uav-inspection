@@ -15,6 +15,8 @@ import {
   X,
 } from 'lucide-vue-next'
 import WallLocationMap from '../components/wall/WallLocationMap.vue'
+import WallKindBar from '../components/wall/WallKindBar.vue'
+import { wallKindColor } from '../utils/wallKinds'
 import '../components/wall/wallWorkspace.css'
 import InspectionHeader from '../components/common/InspectionHeader.vue'
 import DetectionVideoFrame from '../components/common/DetectionVideoFrame.vue'
@@ -1118,13 +1120,8 @@ function refreshDisplayDetectionsForFrame(mediaTime = videoRef.value?.currentTim
 }
 
 function detectionColor(name: WallClassName) {
-  const colors: Record<WallClassName, string> = {
-    Crack: '#ef4444',
-    Seepage: '#14b8a6',
-    TileSpalling: '#f59e0b',
-    Hollowing: '#8b5cf6',
-  }
-  return colors[name] || '#14b8a6'
+  // 配色统一由 utils/wallKinds 提供，保证与工作台视频框、分布条三处一致
+  return wallKindColor(name)
 }
 
 function detectionBadgeClass(name: WallClassName) {
@@ -1432,6 +1429,7 @@ onUnmounted(() => {
           <div class="text-right text-xs leading-5 text-slate-500"><div>{{ insightTask?.subtitleName || '未关联字幕' }}</div><div>{{ detectionLogEntries.length }} 张日志图片</div></div>
         </div>
 
+        <WallKindBar :counts="{ ...aggregateStats }" title="缺陷类别分布" hint="按本任务检测日志累计" class="mt-4" />
         <div class="mt-4 grid min-h-[650px] gap-4 lg:grid-cols-[360px_minmax(0,1fr)]">
           <section class="flex min-h-0 flex-col overflow-hidden rounded-lg border border-slate-300 bg-slate-100">
             <div class="border-b border-slate-200 bg-white px-4 py-3"><h4 class="font-semibold text-slate-900">任务日志图片</h4><p class="mt-1 text-xs text-slate-500">拖动右侧滑动条浏览，点击图片查看详情</p></div>

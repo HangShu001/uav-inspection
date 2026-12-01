@@ -570,6 +570,8 @@ def detect_preview(payload: LiveFrame):
         predict = preview_predictor(version)
         detections = [
             {'bbox': item['bbox'], 'name': item['name'],
+             'cn': item.get('cn', ''),
+             'conf': round(float(item.get('conf') or 0), 3),
              'label': KIND_LABELS.get(item['name'], item.get('cn') or item['name'])}
             for item in predict(frame, 1 - payload.sensitivity, 0.45)
         ]
