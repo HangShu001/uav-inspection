@@ -57,6 +57,14 @@ function clearPreview() {
   previewAbort?.abort()
   preview.value = null
 }
+function onSeeked() {
+  videoTime.value = video.value?.currentTime || 0
+  // 拖回开头视为重播：实时累计清零，否则同一段视频看两遍数字会翻倍
+  if (videoTime.value < 1) {
+    resetLiveCounts()
+    barMode.value = 'record'
+  }
+}
 let lastPreviewAt = 0
 async function detectPlayback() {
   const player = video.value
@@ -99,7 +107,7 @@ async function detectPlayback() {
 }
 // 实时抽帧检测为默认行为：由 @play 事件与 previewTimer 持续驱动，无需开关。
 const sensitivity = ref(0.75)
-watch([model, taskId, sensitivity], () => { clearPreview(); previewError.value = ''; resetLiveCounts() })
+watch([model, taskId, sensitivity], () => { clearPreview(); previewError.value = ''; resetLiveCounts(); barMode.value = 'record' })
 const iou = ref(0.45)
 const mode = ref<'sample' | 'all'>('sample')
 const tab = ref<'findings' | 'orders'>('findings')
@@ -205,9 +213,16 @@ function accumulateLive(frame: FrameDetectionResult) {
 }
 
 const liveTotal = computed(() => Object.values(liveCounts.value).reduce((sum, value) => sum + value, 0))
-// 播过就有实时数，没播过则退回巡检记录，避免打开任务时四条全是 0 看不出所以然
-const barCounts = computed(() => liveTotal.value > 0 ? liveCounts.value : kindCounts.value)
-const barHint = computed(() => liveTotal.value > 0 ? '播放中实时累加' : '按巡检记录统计')
+const recordTotal = computed(() => Object.values(kindCounts.value).reduce((sum, value) => sum + value, 0))
+
+// 两种口径并列展示，由用户显式切换，避免「这个数到底是实时还是记录」的误读。
+// 默认看记录（打开任务就有意义），一旦开始播放并检出了新目标，自动切到实时。
+const barMode = ref<'live' | 'record'>('record')
+watch(liveTotal, (total, previous) => {
+  if (total > 0 && previous === 0) barMode.value = 'live'
+})
+const barCounts = computed(() => barMode.value === 'live' ? liveCounts.value : kindCounts.value)
+const barHint = computed(() => barMode.value === 'live' ? '本次播放累计' : '离线分析结果')
 const telemetry = computed(() => {
   const at = videoTime.value - (current.value?.task.offset || 0)
   const frame = findTelemetry(frames.value, at)
@@ -234,6 +249,14 @@ const visibleFindings = computed(() => {
   }
   return detail.findings.filter(finding => filter.value === 'all' ? finding.state !== 'merged' : finding.state === filter.value)
 })
+// 逐帧分析一个任务能产出上千条记录，全量渲染会卡；按页切，一页 50 条。
+const PAGE_SIZE = 50
+const findingPage = ref(0)
+const pagedFindings = computed(() =>
+  visibleFindings.value.slice(findingPage.value * PAGE_SIZE, (findingPage.value + 1) * PAGE_SIZE))
+const findingPageCount = computed(() => Math.max(1, Math.ceil(visibleFindings.value.length / PAGE_SIZE)))
+watch([filter, taskId], () => { findingPage.value = 0 })
+watch(findingPageCount, count => { if (findingPage.value > count - 1) findingPage.value = count - 1 })
 const mayDraft = computed(() => selected.value.length > 0 &&
   selected.value.every(id => current.value?.findings.find(finding => finding.id === id)?.state === 'confirmed'))
 const covered = computed(() => run.value && current.value?.task.duration
@@ -581,7 +604,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
             <div class="video-frame relative">
               <video :key="current.task.id" ref="video" :src="current.task.video_url" controls playsinline preload="metadata"
                 class="workspace-video"
-                @timeupdate="videoTime = video?.currentTime || 0" @seeking="clearPreview" @seeked="videoTime = video?.currentTime || 0" @pause="clearPreview" @play="detectPlayback" @error="videoError = true; clearPreview()" />
+                @timeupdate="videoTime = video?.currentTime || 0" @seeking="clearPreview" @seeked="onSeeked" @pause="clearPreview" @play="detectPlayback" @error="videoError = true; clearPreview()" />
               <WallDetectionOverlay v-if="preview" :frame="preview" />
             </div>
             <div class="footage-controls">
@@ -639,7 +662,19 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
             </div>
 
             <section ref="reviewPanel" class="review-panel">
-              <WallKindBar :counts="barCounts" :title="'缺陷类别分布'" :hint="barHint" class="kind-bar-slot" />
+              <WallKindBar :counts="barCounts" title="缺陷类别分布" :hint="barHint" class="kind-bar-slot">
+                <template #tools>
+                  <div class="kind-toggle" role="group" aria-label="统计口径">
+                    <button type="button" :class="{ active: barMode === 'live' }" :disabled="liveTotal === 0"
+                      :title="liveTotal === 0 ? '播放视频后开始累计' : '本次播放累计'"
+                      @click="barMode = 'live'">实时 {{ liveTotal }}</button>
+                    <button type="button" :class="{ active: barMode === 'record' }" title="离线分析结果"
+                      @click="barMode = 'record'">记录 {{ recordTotal }}</button>
+                  </div>
+                  <button v-if="barMode === 'live' && liveTotal > 0" type="button" class="kind-reset"
+                    title="清零后重新累计" @click="resetLiveCounts">重置</button>
+                </template>
+              </WallKindBar>
               <div class="review-head">
                 <div class="review-nav">
                   <button :aria-pressed="tab === 'findings'" @click="tab = 'findings'; findingView = 'list'"><ListChecks :size="17" /> 巡检记录</button>
@@ -666,7 +701,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                   </div>
                   <div class="finding-layout" :data-view="findingView">
                     <ul v-show="findingView === 'list'" class="record-list divide-y divide-slate-200" aria-label="巡检记录列表">
-                      <li v-for="finding in visibleFindings" :key="finding.id" class="record-row flex items-center gap-2">
+                      <li v-for="finding in pagedFindings" :key="finding.id" class="record-row flex items-center gap-2">
                         <input v-if="manager && ['pending','confirmed'].includes(finding.state)" v-model="selected" type="checkbox" :value="finding.id"
                           :aria-label="'选择 ' + time(finding.evidence_time) + ' 的记录'" class="size-4 shrink-0 accent-teal-700" />
                         <button class="flex min-w-0 flex-1 items-center gap-2 rounded-md p-1 text-left hover:bg-slate-50" @click="openFinding(finding)">
@@ -676,6 +711,11 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                       </li>
                       <li v-if="!visibleFindings.length" class="py-4 text-xs text-slate-600">{{ !run && !current.findings.length ? '还未检测。' : run?.state === 'completed' && !current.findings.length ? '本次已检测画面未发现疑似缺陷。' : '暂无符合条件的记录。' }}</li>
                     </ul>
+                    <div v-if="visibleFindings.length > PAGE_SIZE" class="pager">
+                      <span class="pager-info">共 {{ visibleFindings.length }} 条 · 第 {{ findingPage + 1 }} / {{ findingPageCount }} 页</span>
+                      <button type="button" class="button" :disabled="findingPage === 0" @click="findingPage--">上一页</button>
+                      <button type="button" class="button" :disabled="findingPage >= findingPageCount - 1" @click="findingPage++">下一页</button>
+                    </div>
                     <div v-if="currentFinding && findingView === 'detail'" class="finding-detail">
                       <div class="detail-head"><button type="button" class="button" @click="findingView = 'list'"><ArrowLeft :size="14" /> 返回列表</button></div>
                       <img v-if="currentFinding.image_url" :src="currentFinding.image_url" alt="缺陷检测截图" class="w-full rounded-md bg-slate-100 object-contain" />
@@ -798,6 +838,13 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
 }
 .workspace-footage, .workspace-rail { min-width: 0; min-height: 0; padding: .6rem .75rem; display: flex; flex-direction: column; overflow: hidden; }
 .kind-bar-slot { flex: 0 0 auto; margin-bottom: .5rem; }
+.kind-toggle { display: inline-flex; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; }
+.kind-toggle button { padding: 2px 9px; font-size: 11px; line-height: 16px; color: #64748b; background: #fff; border: 0; cursor: pointer; }
+.kind-toggle button.active { background: #0f766e; color: #fff; }
+.kind-toggle button:disabled { color: #cbd5e1; cursor: not-allowed; background: #fff; }
+.kind-reset { font-size: 11px; color: #0f766e; background: none; border: 0; padding: 0 2px; cursor: pointer; text-decoration: underline; }
+.pager { display: flex; align-items: center; gap: .4rem; padding: .5rem .1rem .1rem; }
+.pager-info { font-size: 11px; color: #64748b; margin-right: auto; }
 .footage-head { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem; margin-bottom: .45rem; }
 .video-frame { flex: 1; min-width: 0; min-height: 250px; overflow: hidden; border-radius: 8px; background: #0b1624; }
 .workspace-video { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; }

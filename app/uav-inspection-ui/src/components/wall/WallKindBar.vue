@@ -33,6 +33,7 @@ const rows = computed(() => WALL_KINDS.map(kind => {
     <header class="wall-kind-bar__head">
       <h3 class="wall-kind-bar__title">{{ title }}</h3>
       <span v-if="hint" class="wall-kind-bar__hint">{{ hint }}</span>
+      <slot name="tools" />
       <span class="wall-kind-bar__total">共 {{ total }} 处</span>
     </header>
     <ul class="wall-kind-bar__rows">
@@ -57,6 +58,7 @@ const rows = computed(() => WALL_KINDS.map(kind => {
 }
 .wall-kind-bar__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 8px;
   margin-bottom: 10px;
