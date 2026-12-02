@@ -18,7 +18,17 @@ logger = logging.getLogger("AI-Inference")
 
 PERSON_CONFIDENCE = 0.08
 PERSON_MIN_LABEL_CONFIDENCE = 0.12
-PERSON_INFERENCE_SIZE = 1536
+# 逐帧推理（不抽帧）以保证 ByteTrack 检测框连续跟住目标；
+# 推理分辨率是单帧耗时的主要来源，1536 比仓库标注/训练用的 960/1280 高得多。
+# 用环境变量可覆盖，默认 1280：兼顾小目标召回与 CPU 推理速度。
+def _inference_size() -> int:
+    try:
+        value = int(os.getenv('UAV_HEATMAP_INFER_SIZE', '1280'))
+        return value if 640 <= value <= 1920 else 1280
+    except (TypeError, ValueError):
+        return 1280
+
+PERSON_INFERENCE_SIZE = _inference_size()
 
 
 def _is_valid_aerial_person_box(box, confidence: float, img_width: int, img_height: int) -> bool:
@@ -116,51 +126,6 @@ class InferenceEngine:
                 "progress": 0
             }
         return self.task_states[task_id]
-
-    @serialized_inference
-    def _run_ai_task(self, frame, curr_tel, w, h):
-        if not self.model:
-            return []
-
-        try:
-            results = self.model.track(
-                frame,
-                verbose=False,
-                persist=True,
-                tracker=self.tracker_config,
-                conf=0.15,      # 降低阈值以提高检测灵敏度
-                iou=0.5,        # NMS IoU 阈值
-            )
-        except Exception as exc:
-            logger.warning("Track failed, fallback to predict: %s", exc)
-            results = self.model.predict(frame, verbose=False, conf=0.15, iou=0.5)
-
-        targets = []
-        if not results or results[0].boxes is None:
-            return targets
-
-        boxes = results[0].boxes
-        xyxy = boxes.xyxy.cpu().numpy() if hasattr(boxes.xyxy, "cpu") else np.array(boxes.xyxy)
-        confs = boxes.conf.cpu().numpy() if getattr(boxes, "conf", None) is not None else None
-        clss = boxes.cls.cpu().numpy() if getattr(boxes, "cls", None) is not None else None
-        ids = boxes.id.cpu().numpy() if getattr(boxes, "id", None) is not None else None
-
-        for idx, box in enumerate(xyxy):
-            x1, y1, x2, y2 = box
-            bbox = [float(x1), float(y1), float(x2), float(y2)]
-            g_lat, g_lon = pixel_to_wgs84(bbox, curr_tel, img_width=w, img_height=h, hfov_deg=self.hfov_deg)
-            track_id = int(ids[idx]) if ids is not None else int(idx)
-            class_id = int(clss[idx]) if clss is not None else 0
-            confidence = float(confs[idx]) if confs is not None else 0.0
-            targets.append({
-                "trackId": track_id,
-                "classId": class_id,
-                "confidence": confidence,
-                "bbox": bbox,
-                "geoLat": float(g_lat),
-                "geoLon": float(g_lon)
-            })
-        return targets
 
     @serialized_inference
     def _run_ai_task(self, frame, curr_tel, w, h):

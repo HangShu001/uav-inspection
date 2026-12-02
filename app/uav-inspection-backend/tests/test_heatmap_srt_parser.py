@@ -29,6 +29,17 @@ class HeatmapSrtParserTests(unittest.TestCase):
         self.assertEqual(data[7]['frameId'], 7)
         self.assertEqual(data[7]['yaw'], 0)
 
+    def test_gps_without_brackets_or_altitude_is_still_parsed(self):
+        # 无方括号 + 缺少 rel_alt/gb_pitch 的字幕仍应产出坐标，
+        # 否则目标全部无 geo 坐标，右侧热力图会一个点都没有。
+        data = self.parse('1\n00:00:00,000 --> 00:00:00,999\n'
+                          'FrameCnt: 8\nlatitude:24.5 longitude:102.7\ngb_yaw: 12\n')
+        self.assertIn(8, data)
+        self.assertEqual(data[8]['latitude'], 24.5)
+        self.assertEqual(data[8]['longitude'], 102.7)
+        self.assertEqual(data[8]['altitude'], 0.0)
+        self.assertEqual(data[8]['pitch'], -90.0)
+
     def test_bad_or_missing_gps_blocks_do_not_abort_following_valid_blocks(self):
         data = self.parse('not-a-number\n00:00:00,000 --> 00:00:01,000\ninvalid\n \n'
                           '2\n00:00:01,000 --> 00:00:02,000\nFrameCnt: 2\nno GPS\n\n'

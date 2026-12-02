@@ -4,15 +4,15 @@
     <div class="absolute top-[-10%] right-[-5%] w-[40%] h-[40%] bg-cyan-300/20 rounded-full blur-[120px] pointer-events-none"></div>
     <div class="absolute bottom-[-10%] left-[-5%] w-[40%] h-[40%] bg-sky-300/20 rounded-full blur-[120px] pointer-events-none"></div>
     <div class="absolute inset-0 bg-[url('data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNDAiIGhlaWdodD0iNDAiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PGRlZnM+PHBhdHRlcm4gaWQ9ImdyaWQiIHdpZHRoPSI0MCIgaGVpZ2h0PSI0MCIgcGF0dGVyblVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHBhdGggZD0iTSAwIDEwIEwgNDAgMTAgTSAxMCAwIEwgMTAgNDAiIGZpbGw9Im5vbmUiIHN0cm9rZT0icmdiYSgwLCAwLCAwLCAwLjAyKSIgc3Ryb2tlLXdpZHRoPSIxIi8+PC9wYXR0ZXJuPjwvZGVmcz48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWxsPSJ1cmwoI2dyaWQpIi8+PC9zdmc+')] pointer-events-none z-0"></div>
-    
+
     <div class="z-20 px-4 pt-4 md:px-6">
       <InspectionHeader title="热力客流监测" :task-name="currentTaskName">
         <template #actions>
-        <TaskSelector 
-          :tasks="taskList" 
-          v-model="activeTaskId" 
+        <TaskSelector
+          :tasks="taskList"
+          v-model="activeTaskId"
           :busy-task-id="taskActionBusyId"
-          @change="handleTaskChange" 
+          @change="handleTaskChange"
           @rename="handleTaskRename"
           @delete="handleTaskDelete"
         />
@@ -80,7 +80,7 @@
 
       <section class="order-1 flex min-w-0 flex-1 flex-col gap-6 lg:order-none">
         <div class="flex min-h-0 flex-1 flex-col gap-6 lg:flex-row">
-          
+
           <div class="relative flex min-h-[360px] w-full flex-col overflow-hidden rounded-lg border border-slate-700/50 bg-slate-900 shadow-[0_12px_40px_-12px_rgba(0,0,0,0.3)] sm:min-h-[520px] lg:min-h-0 lg:w-1/2">
             <div class="pointer-events-none absolute left-4 top-14 z-30 flex flex-col gap-2">
               <div class="bg-black/50 backdrop-blur-md border border-cyan-500/30 text-cyan-400 text-xs font-mono px-3 py-1.5 rounded-lg shadow-[0_0_15px_rgba(6,182,212,0.2)]">
@@ -90,11 +90,11 @@
                 FPS <span class="text-white ml-2">{{ videoFps }}</span>
               </div>
             </div>
-            
+
             <div class="flex-1 relative bg-black">
-               <VideoPlayer 
+               <VideoPlayer
                   ref="videoPlayerRef"
-                  :videoUrl="currentVideoUrl" 
+                  :videoUrl="currentVideoUrl"
                   :targets="frozenTargets"
                   @play="handlePlayState(true)"
                   @pause="handlePlayState(false)"
@@ -145,9 +145,9 @@
       </section>
     </main>
 
-    <UploadModal 
-      v-model:visible="isUploadModalVisible" 
-      @submit-success="handleUploadSuccess" 
+    <UploadModal
+      v-model:visible="isUploadModalVisible"
+      @submit-success="handleUploadSuccess"
     />
     <ExportModal
       v-model:visible="isExportModalVisible"
@@ -391,14 +391,30 @@ const taskSync = useTaskSync();
 const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '') || import.meta.env.BASE_URL.replace(/\/$/, '');
 
 const heatmapTargets = computed<TrackTarget[]>(() => {
-  const telemetry = videoGIS.currentTelemetry.value;
-  if (!hasValidTelemetry(telemetry)) return frozenTargets.value;
+  const targets = frozenTargets.value;
+  if (!targets.length) return targets;
 
+  const telemetry = videoGIS.currentTelemetry.value;
   const { width, height } = getCurrentVideoSize();
-  return frozenTargets.value.map((target) => {
+
+  // 无有效遥测时，用地图中心作为兜底基准，保证热力点仍能显示，
+  // 而不是因为整批目标缺少 geoLat/geoLon 被 HeatMapView 全部过滤掉。
+  const fallback: TelemetryFrame = {
+    frameId: videoGIS.currentFrameId.value,
+    timestamp: '',
+    latitude: mapCenter.value[0],
+    longitude: mapCenter.value[1],
+    altitude: 0,
+    pitch: -90,
+    roll: 0,
+    yaw: 0,
+  };
+  const base = hasValidTelemetry(telemetry) ? telemetry : fallback;
+
+  return targets.map((target) => {
     if (Number.isFinite(target.geoLat) && Number.isFinite(target.geoLon)) return target;
 
-    const projected = pixelToWgs84(target.bbox, telemetry, width, height);
+    const projected = pixelToWgs84(target.bbox, base, width, height);
     if (!projected) return target;
 
     return {
@@ -457,6 +473,15 @@ watch(currentHeadcount, (newCount) => {
   }
 });
 
+// 推理服务不可用（如 503 缺模型）时明确提示，避免界面停在“预加载中”且无反馈
+watch(inferenceSocket.serverError, (message) => {
+  if (!message) return;
+  noticeMessage.value = `检测服务不可用：${message}`;
+  noticeTone.value = 'error';
+  preloadStatus.value = 'failed';
+  taskSync.stopPolling();
+});
+
 const updateTaskListStatus = (taskId: string, status: PatrolTask['status'], progress: number) => {
   const index = taskList.value.findIndex(item => item.taskId === taskId);
   if (index >= 0) {
@@ -496,7 +521,7 @@ const handleTaskChange = async (task: PatrolTask) => {
   taskSync.stopPolling();
 
   currentVideoUrl.value = resolveMediaUrl(task.videoUrl, task.taskId);
-  inferenceSocket.disconnect(); 
+  inferenceSocket.disconnect();
   telemetryData.value = [];
   trackingData.value = {};
   currentHeadcount.value = 0;
@@ -513,7 +538,7 @@ const handleTaskChange = async (task: PatrolTask) => {
 
   if (isLiveMode.value) {
     console.log('接入实时分析流...');
-    
+
     inferenceSocket.connect(task.taskId, (frameData) => {
       cachePreloadFrame(frameData);
     });
@@ -536,7 +561,7 @@ const handleTaskChange = async (task: PatrolTask) => {
         console.error('任务处理失败', statusData.error);
       }
     });
-    
+
   } else if (task.status === 'COMPLETED') {
     preloadStatus.value = 'completed';
     setPreloadProgress(100);
@@ -659,7 +684,7 @@ const handleExportConfirm = async (options: { includeMinute: boolean; includeAle
 onMounted(async () => {
   try {
     const res = await getTaskList();
-    taskList.value = res; 
+    taskList.value = res;
   } catch (error) {
     console.error('获取任务列表失败', error);
   }

@@ -18,12 +18,34 @@ export function useVideoGISLink(
   const telemetryIndex = ref<Map<number, TelemetryFrame>>(new Map());
   const lastTelemetry = ref<TelemetryFrame | null>(null);
   let videoFrameCallbackId: number | null = null;
+  // 增量索引：实时推流每帧 push 一条，只处理新增项，避免每帧重建整张 Map
+  let indexedCount = 0;
 
   watch(telemetryData, (data) => {
-    const map = new Map<number, TelemetryFrame>();
-    data.forEach(item => map.set(item.frameId, item));
-    telemetryIndex.value = map;
+    const map = telemetryIndex.value;
+    if (data.length < indexedCount) {
+      map.clear();
+      indexedCount = 0;
+    }
+    for (let i = indexedCount; i < data.length; i += 1) {
+      const item = data[i];
+      if (item && Number.isFinite(item.frameId)) map.set(item.frameId, item);
+    }
+    indexedCount = data.length;
   }, { deep: true, immediate: true });
+
+  // 帧号精确匹配失败时，回溯最近的一帧遥测（SRT 常按固定间隔采样或与视频差 1 帧）
+  const findNearestTelemetry = (frameId: number): TelemetryFrame | null => {
+    const index = telemetryIndex.value;
+    const exact = index.get(frameId);
+    if (exact) return exact;
+    // 最多回溯 60 帧（约 2 秒），避免用到相差过远的坐标
+    for (let offset = 1; offset <= 60; offset += 1) {
+      const candidate = index.get(frameId - offset);
+      if (candidate) return candidate;
+    }
+    return lastTelemetry.value;
+  };
 
   // 核心同步函数：由 requestVideoFrameCallback 驱动
   const onVideoFrameUpdate = (_now: number, metadata: VideoFrameCallbackMetadata) => {
@@ -46,8 +68,10 @@ export function useVideoGISLink(
     if (isPaused) return; // 暂停时只更新帧号，不更新遥测和目标数据
 
     // --- 数据检索闭环 ---
-    // 无论是实时推来的(存入ref了)还是历史API拉取的，都从这里找
-    const telemetry = telemetryIndex.value.get(frameId) || lastTelemetry.value;
+    // 无论是实时推来的(存入ref了)还是历史API拉取的，都从这里找。
+    // SRT 帧号与视频帧号常有 1 帧偏差或按固定间隔采样，精确匹配失败时
+    // 回溯最近的一帧遥测，避免 currentTelemetry 长期为 null 导致热力点全被过滤。
+    const telemetry = findNearestTelemetry(frameId);
     currentTelemetry.value = telemetry || null;
     if (telemetry) {
       lastTelemetry.value = telemetry;
