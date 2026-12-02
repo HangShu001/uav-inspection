@@ -22,6 +22,7 @@
       @play="handlePlay"
       @pause="handlePause"
       @timeupdate="handleTimeUpdate"
+      @seeked="emit('seeked')"
       @loadedmetadata="handleLoadedMetadata"
       @error="handleError"
     ></video>
@@ -45,7 +46,7 @@ const props = defineProps<{
   detectionPaused?: boolean;
 }>();
 
-const emit = defineEmits(['play', 'pause', 'error', 'loadedmetadata']);
+const emit = defineEmits(['play', 'pause', 'error', 'loadedmetadata', 'seeked', 'timeupdate']);
 
 const isPlaying = ref(false);
 const currentTime = ref(0);
@@ -93,6 +94,7 @@ const handleSeek = (seconds: number) => {
 
 const handleTimeUpdate = () => {
   currentTime.value = videoRef.value?.currentTime || 0;
+  emit('timeupdate');
 };
 
 const handlePause = () => {

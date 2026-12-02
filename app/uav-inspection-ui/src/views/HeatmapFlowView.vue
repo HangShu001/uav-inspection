@@ -96,14 +96,17 @@
                   ref="videoPlayerRef"
                   :videoUrl="currentVideoUrl"
                   :targets="frozenTargets"
-                  @play="handlePlayState(true)"
-                  @pause="handlePlayState(false)"
+                  @play="videoGIS.startSync"
+                  @pause="videoGIS.stopSync"
+                  @loadedmetadata="videoGIS.syncCurrentFrame()"
+                  @seeked="videoGIS.syncCurrentFrame()"
+                  @timeupdate="videoGIS.syncOnTimeUpdate"
                 />
             </div>
           </div>
 
           <div class="relative min-h-[360px] w-full overflow-hidden rounded-lg border border-white bg-white/70 p-1.5 shadow-[0_8px_30px_-12px_rgba(14,165,233,0.15)] backdrop-blur-xl sm:min-h-[520px] lg:min-h-0 lg:w-1/2">
-            <div class="w-full h-full rounded-xl overflow-hidden bg-slate-100 relative">
+            <div class="absolute inset-1.5 overflow-hidden rounded-xl bg-slate-100">
               <div class="absolute top-3 right-3 z-[400] bg-white/90 backdrop-blur border border-slate-200 rounded-lg shadow-sm px-3 py-2 flex flex-col gap-2 text-xs font-medium text-slate-600">
                 <div
                   v-if="preloadStatus !== 'idle'"
@@ -196,14 +199,7 @@ const frozenTargets = computed(() => {
   return videoGIS.currentTargets.value;
 });
 let lastTargets: TrackTarget[] = [];
-let liveMapCentered = false;
-
-// 处理播放/暂停
-const handlePlayState = (state: boolean) => {
-  if (state) {
-    videoGIS.startSync();
-  }
-};
+let mapCenteredForTask = false;
 
 // --- 4. 业务状态初始化 ---
 const isUploadModalVisible = ref(false);
@@ -220,7 +216,8 @@ const showBaseLayer = ref(true);
 const showHeatLayer = ref(true);
 
 const currentVideoUrl = ref('');
-const mapCenter = ref<[number, number]>([30.5594, 104.0657]);
+const defaultMapCenter: [number, number] = [30.5594, 104.0657];
+const mapCenter = ref<[number, number]>(defaultMapCenter);
 const mapZoom = ref(18);
 const videoFps = ref(30);
 
@@ -262,7 +259,8 @@ const setPreloadProgress = (value: number) => {
 };
 
 const hasValidTelemetry = (telemetry: Partial<TelemetryFrame> | null | undefined): telemetry is TelemetryFrame => {
-  return Number.isFinite(telemetry?.latitude) && Number.isFinite(telemetry?.longitude);
+  return typeof telemetry?.latitude === 'number' && Math.abs(telemetry.latitude) <= 90
+    && typeof telemetry.longitude === 'number' && Math.abs(telemetry.longitude) <= 180;
 };
 
 const cachePreloadFrame = (frameData: WSFrameMessage) => {
@@ -276,24 +274,22 @@ const cachePreloadFrame = (frameData: WSFrameMessage) => {
   }
 
   const telemetry = frameData.telemetry;
-  if (!hasValidTelemetry(telemetry)) return;
+  if (hasValidTelemetry(telemetry)) {
+    const existing = telemetryData.value.find((item) => item.frameId === telemetry.frameId);
+    if (existing) Object.assign(existing, telemetry);
+    else telemetryData.value.push(telemetry);
 
-  const index = telemetryData.value.findIndex((item) => item.frameId === telemetry.frameId);
-  if (index >= 0) {
-    telemetryData.value[index] = telemetry;
-  } else {
-    telemetryData.value.push(telemetry);
+    if (!mapCenteredForTask) {
+      mapCenter.value = [telemetry.latitude, telemetry.longitude];
+      mapCenteredForTask = true;
+    }
   }
 
-  if (!liveMapCentered || isFollowMode.value) {
-    mapCenter.value = [telemetry.latitude, telemetry.longitude];
-    liveMapCentered = true;
-  }
+  if (frameData.frameId === (videoGIS.currentFrameId.value || 1)) videoGIS.syncCurrentFrame();
 };
 
 const getCurrentVideoSize = () => {
-  const exposed = (videoPlayerRef.value as any)?.videoElement;
-  const videoEl: HTMLVideoElement | null = exposed?.value ?? exposed ?? null;
+  const videoEl = videoPlayerRef.value?.videoElement;
   return {
     width: videoEl?.videoWidth || 3840,
     height: videoEl?.videoHeight || 2160,
@@ -385,7 +381,7 @@ const counterAlertLevel = computed(() => alertState.value.level);
 // --- 5. 实例化 Hooks ---
 const telemetryData = ref<TelemetryFrame[]>([]);
 const trackingData = ref<Record<number, TrackTarget[]>>({});
-const videoGIS = useVideoGISLink(videoPlayerRef as any, telemetryData, trackingData, videoFps, isDetectionPaused);
+const videoGIS = useVideoGISLink(videoPlayerRef, telemetryData, trackingData, videoFps, isDetectionPaused);
 const taskSync = useTaskSync();
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '') || import.meta.env.BASE_URL.replace(/\/$/, '');
@@ -433,9 +429,21 @@ watch(videoGIS.currentTargets, (newTargets) => {
   headcountTrend.value = newCount - currentHeadcount.value;
   currentHeadcount.value = newCount;
 
-  const telemetry = videoGIS.currentTelemetry.value;
-  if (hasValidTelemetry(telemetry) && isFollowMode.value) {
+});
+
+watch([videoGIS.currentTelemetry, videoGIS.currentTargets, isFollowMode], ([telemetry, targets, following]) => {
+  if ((!following && mapCenteredForTask) || isDetectionPaused.value) return;
+  if (hasValidTelemetry(telemetry)) {
     mapCenter.value = [telemetry.latitude, telemetry.longitude];
+    mapCenteredForTask = true;
+    return;
+  }
+  const target = targets.find(({ geoLat, geoLon }) =>
+    typeof geoLat === 'number' && Math.abs(geoLat) <= 90 &&
+    typeof geoLon === 'number' && Math.abs(geoLon) <= 180);
+  if (target?.geoLat !== undefined && target.geoLon !== undefined) {
+    mapCenter.value = [target.geoLat, target.geoLon];
+    mapCenteredForTask = true;
   }
 });
 
@@ -492,23 +500,14 @@ const updateTaskListStatus = (taskId: string, status: PatrolTask['status'], prog
 const loadHistoryData = async (taskId: string) => {
   try {
     const res = await getTaskResult(taskId);
+    if (taskId !== activeTaskId.value) return;
     videoFps.value = res.fps || 30;
     telemetryData.value = res.telemetryData || [];
     trackingData.value = res.trackingData || {};
 
-    const firstTelemetry = telemetryData.value[0] || null;
-    if (firstTelemetry) {
-      const initialFrameId = firstTelemetry.frameId || 0;
-      videoGIS.currentFrameId.value = initialFrameId;
-      videoGIS.currentTelemetry.value = firstTelemetry;
-      videoGIS.currentTargets.value = trackingData.value[initialFrameId] || trackingData.value[initialFrameId + 1] || [];
-      mapCenter.value = [firstTelemetry.latitude, firstTelemetry.longitude];
-    } else {
-      videoGIS.currentFrameId.value = 0;
-      videoGIS.currentTelemetry.value = null;
-      videoGIS.currentTargets.value = [];
-    }
+    videoGIS.syncCurrentFrame();
   } catch (error) {
+    if (taskId !== activeTaskId.value) return;
     preloadStatus.value = 'failed';
     console.error('历史数据加载失败', error);
   }
@@ -520,7 +519,14 @@ const handleTaskChange = async (task: PatrolTask) => {
   noticeTone.value = 'success';
   taskSync.stopPolling();
 
+  videoGIS.stopSync();
+  const video = videoPlayerRef.value?.videoElement;
+  if (video) {
+    video.pause();
+    video.currentTime = 0;
+  }
   currentVideoUrl.value = resolveMediaUrl(task.videoUrl, task.taskId);
+  mapCenter.value = defaultMapCenter;
   inferenceSocket.disconnect();
   telemetryData.value = [];
   trackingData.value = {};
@@ -528,7 +534,7 @@ const handleTaskChange = async (task: PatrolTask) => {
   headcountTrend.value = 0;
   isDetectionPaused.value = false;
   lastTargets = [];
-  liveMapCentered = false;
+  mapCenteredForTask = false;
   isLiveMode.value = task.status === 'PROCESSING' || task.status === 'PENDING';
   videoGIS.currentFrameId.value = 0;
   videoGIS.currentTelemetry.value = null;
@@ -574,9 +580,9 @@ const resetActiveTaskView = () => {
   taskSync.stopPolling();
   inferenceSocket.disconnect();
 
-  const exposed = (videoPlayerRef.value as any)?.videoElement;
-  const videoEl: HTMLVideoElement | null = exposed?.value ?? exposed ?? null;
-  videoEl?.pause();
+  videoGIS.stopSync();
+  videoPlayerRef.value?.videoElement?.pause();
+  mapCenter.value = defaultMapCenter;
 
   activeTaskId.value = null;
   currentVideoUrl.value = '';
@@ -587,7 +593,7 @@ const resetActiveTaskView = () => {
   isDetectionPaused.value = false;
   isLiveMode.value = false;
   lastTargets = [];
-  liveMapCentered = false;
+  mapCenteredForTask = false;
   videoGIS.currentFrameId.value = 0;
   videoGIS.currentTelemetry.value = null;
   videoGIS.currentTargets.value = [];

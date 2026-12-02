@@ -37,15 +37,20 @@ const mapContainer = ref<HTMLElement | null>(null)
 const mapInstance = shallowRef<L.Map | null>(null)
 const heatLayer = shallowRef<L.HeatLayer | null>(null)
 const baseLayer = shallowRef<L.TileLayer | null>(null)
+let resizeObserver: ResizeObserver | undefined
 
 const zoomIn = () => mapInstance.value?.zoomIn()
 const zoomOut = () => mapInstance.value?.zoomOut()
 
 function updateHeatLayer(targets: TrackTarget[]) {
   if (!heatLayer.value) return
-  const heatPoints = targets
-    .filter((target) => target.geoLat !== undefined && target.geoLon !== undefined)
-    .map((target) => [target.geoLat as number, target.geoLon as number, 1] as L.HeatLatLngTuple)
+  const heatPoints: L.HeatLatLngTuple[] = []
+  for (const { geoLat, geoLon } of targets) {
+    if (typeof geoLat === 'number' && Math.abs(geoLat) <= 90 &&
+        typeof geoLon === 'number' && Math.abs(geoLon) <= 180) {
+      heatPoints.push([geoLat, geoLon, 1])
+    }
+  }
   heatLayer.value.setLatLngs(heatPoints)
 }
 
@@ -67,6 +72,7 @@ onMounted(() => {
     radius: 28,
     blur: 20,
     maxZoom: 17,
+    minOpacity: 0.25,
     gradient: { 0.4: '#0ea5e9', 0.6: '#06b6d4', 0.75: '#10b981', 0.9: '#f59e0b', 1: '#ef4444' },
   })
 
@@ -77,6 +83,9 @@ onMounted(() => {
     heatLayer.value.addTo(mapInstance.value)
     updateHeatLayer(props.targets)
   }
+
+  resizeObserver = new ResizeObserver(() => mapInstance.value?.invalidateSize({ animate: false }))
+  resizeObserver.observe(mapContainer.value)
 })
 
 // heatmapTargets 每次计算都返回新数组，无需 deep 遍历（逐帧推理下 deep 开销明显）
@@ -110,12 +119,20 @@ watch(() => props.showHeatLayer, (show) => {
 })
 
 onUnmounted(() => {
+  resizeObserver?.disconnect()
   mapInstance.value?.remove()
   mapInstance.value = null
 })
 </script>
 
 <style scoped>
+/* Leaflet draws inside a zero-width pane and sizes the canvas itself. */
+:deep(.leaflet-heatmap-layer) {
+  max-width: none;
+  max-height: none;
+  pointer-events: none;
+}
+
 :deep(.leaflet-container) {
   z-index: 10 !important;
   background-color: #1e293b !important;
