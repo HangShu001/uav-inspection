@@ -207,7 +207,7 @@ def start_run(task_id: str, payload: RunRequest, account=Depends(require_account
         version = analysis.snapshot_installed()
     with database(write=True) as conn:
         task_for(conn, task_id, user, write=True)
-        active = conn.execute("SELECT id FROM runs WHERE task_id=? AND state IN ('queued','running')", (task_id,)).fetchone()
+        active = conn.execute("SELECT id FROM runs WHERE task_id=? AND state IN ('queued','running','paused')", (task_id,)).fetchone()
         if active:
             raise HTTPException(409, '该任务已有分析在运行')
         run_id = new_id()
@@ -227,11 +227,67 @@ def cancel_run(task_id: str, run_id: str, account=Depends(require_account)):
     with database(write=True) as conn:
         task_for(conn, task_id, user, write=True)
         result = conn.execute("""UPDATE runs SET state='cancelled' WHERE id=? AND task_id=?
-                                  AND state IN ('queued','running')""", (run_id, task_id))
+                                  AND state IN ('queued','running','paused')""", (run_id, task_id))
         if not result.rowcount:
             raise HTTPException(409, '该分析已结束')
+        # 取消时只跑了一部分，留下的记录是半成品：作废掉，让上一轮完整结果继续可见。
+        # 否则取消一次就多一批 pending，数字会越点越乱。
+        conn.execute("UPDATE findings SET state='superseded' WHERE task_id=? AND run_id=? AND state='pending'",
+                     (task_id, run_id))
         record(conn, task_id, run_id, user, 'analysis_cancelled')
     return answer({'id': run_id})
+
+
+@router.post('/tasks/{task_id}/runs/{run_id}/pause')
+def pause_run(task_id: str, run_id: str, account=Depends(require_account)):
+    """视频暂停时挂起分析：保留已跑进度与记录，不作废、不清零。"""
+    user = account['username']
+    with database(write=True) as conn:
+        task_for(conn, task_id, user, write=True)
+        result = conn.execute("""UPDATE runs SET state='paused' WHERE id=? AND task_id=?
+                                  AND state IN ('queued','running')""", (run_id, task_id))
+        if not result.rowcount:
+            raise HTTPException(409, '该分析不在进行中')
+        record(conn, task_id, run_id, user, 'analysis_paused')
+    return answer({'id': run_id})
+
+
+@router.post('/tasks/{task_id}/runs/{run_id}/resume')
+def resume_run(task_id: str, run_id: str, account=Depends(require_account)):
+    """视频恢复播放时接着跑：分析 worker 从暂停前的帧位置继续。"""
+    user = account['username']
+    with database(write=True) as conn:
+        task_for(conn, task_id, user, write=True)
+        result = conn.execute("""UPDATE runs SET state='running' WHERE id=? AND task_id=?
+                                  AND state='paused'""", (run_id, task_id))
+        if not result.rowcount:
+            raise HTTPException(409, '该分析未处于暂停状态')
+        record(conn, task_id, run_id, user, 'analysis_resumed')
+    analysis.wake.set()
+    return answer({'id': run_id})
+
+
+class SeekRequest(BaseModel):
+    seconds: float = Field(ge=0)
+
+
+@router.post('/tasks/{task_id}/runs/{run_id}/seek')
+def seek_run(task_id: str, run_id: str, payload: SeekRequest, account=Depends(require_account)):
+    """拖动视频时把分析解码位置跳到同一时间点，之后从该处继续推理。"""
+    user = account['username']
+    with database(write=True) as conn:
+        task = task_for(conn, task_id, user, write=True)
+        run = conn.execute("""SELECT id FROM runs WHERE id=? AND task_id=?
+                               AND state IN ('queued','running','paused')""", (run_id, task_id)).fetchone()
+        if not run:
+            raise HTTPException(409, '该分析不在进行中')
+        seconds = payload.seconds
+        if task['duration'] and seconds > task['duration']:
+            seconds = task['duration']
+        conn.execute('UPDATE runs SET position=?,coverage=? WHERE id=?', (seconds, seconds, run_id))
+        record(conn, task_id, run_id, user, 'analysis_seeked', f'{seconds:.1f}s')
+    analysis.request_seek(run_id, seconds)
+    return answer({'id': run_id, 'seconds': seconds})
 
 
 class Review(BaseModel):
