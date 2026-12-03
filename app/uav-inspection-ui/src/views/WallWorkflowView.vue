@@ -5,9 +5,11 @@ import { useRoute } from 'vue-router'
 import WallWorkspaceHeader from '../components/wall/WallWorkspaceHeader.vue'
 import '../components/wall/wallWorkspace.css'
 import WallDetectionOverlay from '../components/wall/WallDetectionOverlay.vue'
+import WallKindBar from '../components/wall/WallKindBar.vue'
 import WallLocationMap from '../components/wall/WallLocationMap.vue'
 import WallWorkOrder from '../components/wall/WallWorkOrder.vue'
 import { findTelemetry, parseSrt, type TelemetryFrame } from '../utils/srtParser'
+import { normalizeKindCounts } from '../utils/wallKinds'
 import { webPath } from '../utils/webroot'
 import { uploadInspection, wallError, wallWorkflow, type CountKey, type Finding, type FindingState, type FrameDetectionResult,
   type ModelOption, type OrderAction, type Task, type TaskDetail } from '../api1/wallWorkflow'
@@ -55,11 +57,24 @@ function clearPreview() {
   previewAbort?.abort()
   preview.value = null
 }
+function onSeeked() {
+  videoTime.value = video.value?.currentTime || 0
+  // 拖回开头视为重播：实时累计清零，否则同一段视频看两遍数字会翻倍
+  if (videoTime.value < 1) {
+    resetLiveCounts()
+    barMode.value = 'record'
+  }
+}
+let lastPreviewAt = 0
 async function detectPlayback() {
   const player = video.value
   if (!manager.value || !player || player.paused || player.seeking ||
       player.readyState < 2 || previewBusy.value || !model.value ||
-      analyzing.value || selectedModel.value?.ready === false) return
+      selectedModel.value?.ready === false) return
+  // 离线分析在跑时不禁用实时检测（禁用了播放中就完全没有框），改为降频，
+  // 避免两个推理线程抢 CPU；后台分析占锁时后端会回 429，这里静默跳过。
+  if (analyzing.value && Date.now() - lastPreviewAt < 600) return
+  lastPreviewAt = Date.now()
   const epoch = previewEpoch
   const id = taskId.value
   const controller = new AbortController()
@@ -78,6 +93,7 @@ async function detectPlayback() {
     if (!stopped && epoch === previewEpoch) {
       preview.value = result
       previewError.value = ''
+      accumulateLive(result)
     }
   } catch (failure) {
     if (controller.signal.aborted || stopped || epoch !== previewEpoch) return
@@ -91,7 +107,7 @@ async function detectPlayback() {
 }
 // 实时抽帧检测为默认行为：由 @play 事件与 previewTimer 持续驱动，无需开关。
 const sensitivity = ref(0.75)
-watch([model, taskId, sensitivity], () => { clearPreview(); previewError.value = '' })
+watch([model, taskId, sensitivity], () => { clearPreview(); previewError.value = ''; resetLiveCounts(); barMode.value = 'record' })
 const iou = ref(0.45)
 const mode = ref<'sample' | 'all'>('sample')
 const tab = ref<'findings' | 'orders'>('findings')
@@ -108,7 +124,6 @@ const assistantReply = ref('我可以帮你找待复核记录、跳到指定时�
 const draftPreview = ref(false)
 const clearConfirm = ref(false)
 const findingView = ref<'list' | 'detail'>('list')
-const reviewPanel = ref<HTMLElement>()
 
 const labels: Record<FindingState, string> = { pending: '待复核', confirmed: '已确认', dismissed: '已排除', merged: '已合并' }
 const orderLabels = { draft: '草稿', assigned: '待接单', in_progress: '维修中', review: '待验收', completed: '已完成', cancelled: '已取消' }
@@ -125,6 +140,88 @@ const analyzing = computed(() => run.value?.state === 'running' || run.value?.st
 const currentFinding = computed(() => current.value?.findings.find(item => item.id === findingId.value))
 const order = computed(() => current.value?.orders.find(item => item.id === orderId.value))
 const manager = computed(() => current.value?.can_manage ?? false)
+// 类别分布按巡检记录统计，排除已排除/已合并的记录，口径与下方日志列表一致。
+const kindCounts = computed(() => {
+  const counts: Record<string, number> = {}
+  for (const finding of current.value?.findings ?? []) {
+    if (finding.state === 'dismissed' || finding.state === 'merged') continue
+    counts[finding.kind] = (counts[finding.kind] || 0) + 1
+  }
+  return normalizeKindCounts(counts)
+})
+
+// 播放中的实时累加：同一处缺陷会在连续帧里反复被检出，这里做简化跟踪去重，
+// 否则每 500 ms 累加一次，10 秒就能把 3 处刷成 60 处。
+const LIVE_TRACK_TTL = 16          // 抽帧约 500 ms 一次，16 帧≈8 秒内视为同一目标
+const liveCounts = ref<Record<string, number>>({ Crack: 0, Seepage: 0, TileSpalling: 0, Hollowing: 0 })
+let liveTracks: { name: string; cx: number; cy: number; w: number; h: number; bbox: number[]; lastFrame: number }[] = []
+let liveFrame = 0
+
+function resetLiveCounts() {
+  liveTracks = []
+  liveFrame = 0
+  liveCounts.value = { Crack: 0, Seepage: 0, TileSpalling: 0, Hollowing: 0 }
+}
+
+function boxMetrics(bbox: number[]) {
+  const [x1, y1, x2, y2] = bbox
+  const w = Math.max(1, x2 - x1)
+  const h = Math.max(1, y2 - y1)
+  return { cx: x1 + w / 2, cy: y1 + h / 2, w, h }
+}
+
+function boxIou(a: number[], b: number[]) {
+  const [ax1, ay1, ax2, ay2] = a
+  const [bx1, by1, bx2, by2] = b
+  const iw = Math.max(0, Math.min(ax2, bx2) - Math.max(ax1, bx1))
+  const ih = Math.max(0, Math.min(ay2, by2) - Math.max(ay1, by1))
+  const inter = iw * ih
+  if (!inter) return 0
+  const union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+  return union > 0 ? inter / union : 0
+}
+
+function accumulateLive(frame: FrameDetectionResult) {
+  liveFrame += 1
+  liveTracks = liveTracks.filter(track => liveFrame - track.lastFrame <= LIVE_TRACK_TTL)
+  const used = new Set<number>()
+  const detections = (frame.detections ?? []).filter(det =>
+    det.bbox.length === 4 && det.bbox.every(Number.isFinite))
+  for (const det of [...detections].sort((a, b) => (b.conf ?? 0) - (a.conf ?? 0))) {
+    const m = boxMetrics(det.bbox)
+    let bestIndex = -1
+    let bestScore = -Infinity
+    liveTracks.forEach((track, index) => {
+      if (track.name !== det.name || used.has(index)) return
+      const iou = boxIou(det.bbox, track.bbox)
+      const centerDist = Math.hypot(m.cx - track.cx, m.cy - track.cy)
+      const sizeRef = Math.max(18, m.w, m.h, track.w, track.h)
+      // 同一目标判据：框重叠或中心足够近（框会随镜头轻微漂移）
+      if (iou < 0.12 && centerDist > sizeRef * 0.85) return
+      const score = iou * 3 - centerDist / sizeRef - (liveFrame - track.lastFrame) * 0.02
+      if (score > bestScore) { bestScore = score; bestIndex = index }
+    })
+    if (bestIndex >= 0) {
+      used.add(bestIndex)
+      liveTracks[bestIndex] = { name: det.name, ...m, bbox: det.bbox, lastFrame: liveFrame }
+    } else {
+      liveTracks.push({ name: det.name, ...m, bbox: det.bbox, lastFrame: liveFrame })
+      liveCounts.value[det.name] = (liveCounts.value[det.name] || 0) + 1
+    }
+  }
+}
+
+const liveTotal = computed(() => Object.values(liveCounts.value).reduce((sum, value) => sum + value, 0))
+const recordTotal = computed(() => Object.values(kindCounts.value).reduce((sum, value) => sum + value, 0))
+
+// 两种口径并列展示，由用户显式切换，避免「这个数到底是实时还是记录」的误读。
+// 默认看记录（打开任务就有意义），一旦开始播放并检出了新目标，自动切到实时。
+const barMode = ref<'live' | 'record'>('record')
+watch(liveTotal, (total, previous) => {
+  if (total > 0 && previous === 0) barMode.value = 'live'
+})
+const barCounts = computed(() => barMode.value === 'live' ? liveCounts.value : kindCounts.value)
+const barHint = computed(() => barMode.value === 'live' ? '本次播放累计' : '离线分析结果')
 const telemetry = computed(() => {
   const at = videoTime.value - (current.value?.task.offset || 0)
   const frame = findTelemetry(frames.value, at)
@@ -151,6 +248,14 @@ const visibleFindings = computed(() => {
   }
   return detail.findings.filter(finding => filter.value === 'all' ? finding.state !== 'merged' : finding.state === filter.value)
 })
+// 逐帧分析一个任务能产出上千条记录，全量渲染会卡；按页切，一页 50 条。
+const PAGE_SIZE = 50
+const findingPage = ref(0)
+const pagedFindings = computed(() =>
+  visibleFindings.value.slice(findingPage.value * PAGE_SIZE, (findingPage.value + 1) * PAGE_SIZE))
+const findingPageCount = computed(() => Math.max(1, Math.ceil(visibleFindings.value.length / PAGE_SIZE)))
+watch([filter, taskId], () => { findingPage.value = 0 })
+watch(findingPageCount, count => { if (findingPage.value > count - 1) findingPage.value = count - 1 })
 const mayDraft = computed(() => selected.value.length > 0 &&
   selected.value.every(id => current.value?.findings.find(finding => finding.id === id)?.state === 'confirmed'))
 const covered = computed(() => run.value && current.value?.task.duration
@@ -189,6 +294,17 @@ async function refreshModels() {
   canUploadModel.value = data.can_upload
   modelUploadHint.value = data.upload_hint || ''
   if (!models.value.some(item => item.id === model.value)) model.value = models.value.find(item => item.ready !== false)?.id || models.value[0]?.id || ''
+}
+// 点「开始检测」的语义是「我要看检测过程」，所以起分析的同时把视频播起来；
+// 浏览器若因自动播放策略拒绝，静默忽略，不影响分析本身。
+async function startDetection() {
+  await wallWorkflow.run(taskId.value, model.value, sensitivity.value, mode.value, iou.value)
+  await refresh()
+  try {
+    await video.value?.play()
+  } catch {
+    /* 自动播放被浏览器拦截时保持暂停，用户手动点播放即可 */
+  }
 }
 async function act(operation: () => Promise<void>, success?: string) {
   if (busy.value) return
@@ -265,7 +381,7 @@ onMounted(async () => {
   pollTimer = window.setInterval(() => {
     if (taskId.value && !busy.value) void refresh().catch(() => {})
   }, 3000)
-  previewTimer = window.setInterval(() => { void detectPlayback() }, 500)
+  previewTimer = window.setInterval(() => { void detectPlayback() }, 250)
 })
 onUnmounted(() => {
   stopped = true
@@ -321,11 +437,12 @@ function saveOffset(value: number) {
     await refresh()
   }, '字幕时间已调整。')
 }
-function seek(seconds: number) {
+// scroll=false 时只改播放位置，不把页面滚到视频——弹窗里点记录不该带动背后的页面
+function seek(seconds: number, scroll = true) {
   if (!video.value) return
   video.value.currentTime = seconds
   videoTime.value = seconds
-  video.value.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  if (scroll) video.value.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 }
 function openFinding(finding: Finding) {
   findingId.value = finding.id
@@ -333,7 +450,7 @@ function openFinding(finding: Finding) {
   note.value = finding.note
   kind.value = finding.kind || 'TileSpalling'
   findingView.value = 'detail'
-  seek(finding.evidence_time)
+  seek(finding.evidence_time, !recordModal.value)
 }
 function review(finding: Finding, state: FindingState) {
   void act(async () => {
@@ -387,11 +504,23 @@ function orderPhoto(kind: 'before' | 'after', file: File) {
     await refresh()
   }, '照片已保存。')
 }
-function changeFilter(value: typeof filter.value, reveal = false) {
+const recordModal = ref(false)
+// 记录列表移进弹窗：点顶部卡片或右侧入口都走这里，不再滚动整页去找面板
+function openRecords(value: typeof filter.value = 'all') {
   filter.value = value
   tab.value = 'findings'
   findingView.value = 'list'
-  if (reveal) reviewPanel.value?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  findingPage.value = 0
+  recordModal.value = true
+}
+function changeFilter(value: typeof filter.value, reveal = false) {
+  if (reveal) {
+    openRecords(value)
+    return
+  }
+  filter.value = value
+  tab.value = 'findings'
+  findingView.value = 'list'
 }
 async function ask(text = prompt.value, useProvider = true): Promise<void> {
   if (!text.trim()) return
@@ -498,8 +627,8 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
             <div class="video-frame relative">
               <video :key="current.task.id" ref="video" :src="current.task.video_url" controls playsinline preload="metadata"
                 class="workspace-video"
-                @timeupdate="videoTime = video?.currentTime || 0" @seeking="clearPreview" @seeked="videoTime = video?.currentTime || 0" @pause="clearPreview" @play="detectPlayback" @error="videoError = true; clearPreview()" />
-              <WallDetectionOverlay v-if="preview" :frame="preview" />
+                @timeupdate="videoTime = video?.currentTime || 0" @seeking="clearPreview" @seeked="onSeeked" @pause="clearPreview" @play="detectPlayback" @error="videoError = true; clearPreview()" />
+              <WallDetectionOverlay :frame="preview" />
             </div>
             <div class="footage-controls">
               <div v-if="manager" class="control-row">
@@ -520,7 +649,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                 <details v-else class="detection-settings">
                   <summary class="cursor-pointer font-semibold"><SlidersHorizontal :size="15" class="mr-1 inline-block align-[-2px]" />检测设置</summary>
                   <div class="mt-2 grid gap-2 sm:grid-cols-2">
-                    <label>检测模型<select v-model="model" class="field"><option value="" disabled>请选择模型</option><option v-for="option in models" :key="option.id" :value="option.id">{{ option.name }}</option></select></label>
+                    <label>检测模型<select v-model="model" class="field"><option value="" disabled>请选择模型</option><option v-for="option in models" :key="option.id" :value="option.id">{{ option.name }}{{ option.detail ? ' · ' + option.detail : '' }}</option></select></label>
                     <label>检测范围<select v-model="mode" class="field"><option value="sample">快速分析</option><option value="all">逐帧分析</option></select></label>
                     <label>检测灵敏度 {{ Math.round(sensitivity * 100) }}%
                       <input v-model.number="sensitivity" type="range" min="0.05" max="0.95" step="0.01" class="mt-1 block w-full accent-teal-700" />
@@ -535,7 +664,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                   </form>
                 </details>
                 <button v-if="!analyzing" class="primary" :disabled="busy || !model || selectedModel?.ready === false"
-                  @click="act(async () => { await wallWorkflow.run(taskId, model, sensitivity, mode, iou); await refresh() }, '分析已开始，可继续查看视频。')">开始检测</button>
+                  @click="act(startDetection, '分析已开始，视频已开始播放。')">开始检测</button>
                 <p v-if="!model" class="text-slate-600">开始检测前，请在检测设置中添加模型。</p>
               </div>
             </div>
@@ -555,80 +684,25 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
               </dl>
             </div>
 
-            <section ref="reviewPanel" class="review-panel">
-              <div class="review-head">
-                <div class="review-nav">
-                  <button :aria-pressed="tab === 'findings'" @click="tab = 'findings'; findingView = 'list'"><ListChecks :size="17" /> 巡检记录</button>
-                  <button :aria-pressed="tab === 'orders'" @click="tab = 'orders'; orderId = ''"><Wrench :size="17" /> 维修工单</button>
+            <WallKindBar :counts="barCounts" title="缺陷类别分布" :hint="barHint" class="kind-bar-slot">
+              <template #tools>
+                <div class="kind-toggle" role="group" aria-label="统计口径">
+                  <button type="button" :class="{ active: barMode === 'live' }" :disabled="liveTotal === 0"
+                    :title="liveTotal === 0 ? '播放视频后开始累计' : '本次播放累计'"
+                    @click="barMode = 'live'">实时 {{ liveTotal }}</button>
+                  <button type="button" :class="{ active: barMode === 'record' }" title="离线分析结果"
+                    @click="barMode = 'record'">记录 {{ recordTotal }}</button>
                 </div>
-                <div v-if="manager" class="review-actions">
-                  <a class="button" :href="webPath('/api/v1/wall/workflow/tasks/' + taskId + '/export')"><FileDown :size="16" /> 导出明细</a>
-                  <a class="button" :href="webPath('/api/v1/wall/workflow/tasks/' + taskId + '/report')"><FileDown :size="16" /> 导出报告</a>
-                </div>
-              </div>
-              <div class="review-body">
-                <template v-if="tab === 'findings'">
-                  <div class="review-tools">
-                    <label>筛选<select v-model="filter" class="field">
-                      <option value="all">全部记录</option><option v-for="card in cards" :key="card.key" :value="card.key">{{ card.label }}</option><option value="dismissed">已排除</option>
-                    </select></label>
-                    <button v-if="manager" class="primary" :disabled="busy || !mayDraft" @click="draftPreview = true">生成工单</button>
-                    <button v-if="manager && currentFinding && selected.some(id => id !== currentFinding?.id)" class="button" :disabled="busy" @click="mergeFindings">合并到当前记录</button>
-                    <button v-if="manager && visibleFindings.length" class="button button--danger" :disabled="busy" @click="clearConfirm = true"><Trash2 :size="14" /> 一键清除</button>
-                  </div>
-                  <div v-if="draftPreview" class="draft-preview">
-                    <p>{{ current.task.building }} {{ current.task.facade }} · 已选 {{ selected.length }} 处确认缺陷</p>
-                    <div class="mt-2 flex gap-2"><button class="primary" :disabled="busy || !mayDraft" @click="draft">确认生成草稿</button><button class="button" @click="draftPreview = false">返回</button></div>
-                  </div>
-                  <div class="finding-layout" :data-view="findingView">
-                    <ul v-show="findingView === 'list'" class="record-list divide-y divide-slate-200" aria-label="巡检记录列表">
-                      <li v-for="finding in visibleFindings" :key="finding.id" class="record-row flex items-center gap-2">
-                        <input v-if="manager && ['pending','confirmed'].includes(finding.state)" v-model="selected" type="checkbox" :value="finding.id"
-                          :aria-label="'选择 ' + time(finding.evidence_time) + ' 的记录'" class="size-4 shrink-0 accent-teal-700" />
-                        <button class="flex min-w-0 flex-1 items-center gap-2 rounded-md p-1 text-left hover:bg-slate-50" @click="openFinding(finding)">
-                          <img v-if="finding.image_url" :src="finding.image_url" alt="" loading="lazy" class="h-8 w-12 shrink-0 rounded bg-slate-100 object-cover" />
-                          <span class="min-w-0 flex-1"><span class="block truncate text-sm font-medium">{{ kindLabels[finding.kind] || '缺陷' }} · {{ time(finding.evidence_time) }} · {{ finding.floor || '楼层待核实' }}</span><span class="block truncate text-xs text-slate-600">{{ labels[finding.state] }}<template v-if="finding.zone"> · {{ finding.zone }}</template></span></span>
-                        </button>
-                      </li>
-                      <li v-if="!visibleFindings.length" class="py-4 text-xs text-slate-600">{{ !run && !current.findings.length ? '还未检测。' : run?.state === 'completed' && !current.findings.length ? '本次已检测画面未发现疑似缺陷。' : '暂无符合条件的记录。' }}</li>
-                    </ul>
-                    <div v-if="currentFinding && findingView === 'detail'" class="finding-detail">
-                      <div class="detail-head"><button type="button" class="button" @click="findingView = 'list'"><ArrowLeft :size="14" /> 返回列表</button></div>
-                      <img v-if="currentFinding.image_url" :src="currentFinding.image_url" alt="缺陷检测截图" class="w-full rounded-md bg-slate-100 object-contain" />
-                      <p class="mt-1 text-xs text-slate-600">{{ kindLabels[currentFinding.kind] || '缺陷' }} · 视频 {{ localTime(currentFinding.evidence_time) }} · {{ labels[currentFinding.state] }}<template v-if="currentFinding.zone"> · {{ currentFinding.zone }}</template></p>
-                      <template v-if="manager">
-                        <label class="mt-2 block text-xs">缺陷类型<select v-model="kind" class="field"><option value="Crack">裂缝</option><option value="Seepage">渗水</option><option value="TileSpalling">面砖脱落</option></select></label>
-                        <label class="mt-2 block text-xs">楼层<input v-model.trim="floor" class="field" maxlength="60" placeholder="例如 3 层窗下" /></label>
-                        <label class="mt-2 block text-xs">位置或复核说明<textarea v-model.trim="note" class="field" maxlength="1500" rows="2" /></label>
-                        <div class="mt-2 flex flex-wrap gap-1.5">
-                          <button class="primary" :disabled="busy" @click="review(currentFinding, 'confirmed')">{{ currentFinding.state === 'confirmed' ? '保存复核' : '确认缺陷' }}</button>
-                          <button class="button" :disabled="busy" @click="review(currentFinding, 'dismissed')">排除</button>
-                          <button v-if="currentFinding.state === 'dismissed'" class="button" :disabled="busy" @click="review(currentFinding, 'pending')">恢复待复核</button>
-                        </div>
-                      </template>
-                    </div>
-                  </div>
-                </template>
-                <template v-else>
-                  <div v-if="order" class="order-scroll">
-                    <button type="button" class="button mb-2" @click="orderId = ''"><ArrowLeft :size="14" /> 返回工单列表</button>
-                    <WallWorkOrder :order="order" :findings="current.findings" :manager="manager" :busy="busy"
-                      @update="orderAction" @photo="orderPhoto" @seek="seek" />
-                  </div>
-                  <ul v-else class="record-list order-list divide-y divide-slate-200" aria-label="维修工单列表">
-                    <li v-for="item in current.orders" :key="item.id" class="record-row">
-                      <button class="order-row" type="button" @click="orderId = item.id">
-                        <span class="min-w-0"><strong class="block truncate text-sm">工单 {{ item.id.slice(0, 8) }} · {{ item.finding_ids.length }} 处</strong>
-                          <span v-if="item.assignee" class="block truncate text-xs text-slate-600">{{ item.assignee }}<template v-if="item.due_on"> · {{ item.due_on }} 截止</template></span>
-                        </span>
-                        <span class="wall-status" :data-tone="item.state === 'completed' ? 'green' : item.state === 'draft' ? undefined : 'blue'">{{ orderLabels[item.state] }}</span>
-                      </button>
-                    </li>
-                    <li v-if="!current.orders.length" class="py-4 text-sm text-slate-600">暂无维修工单。</li>
-                  </ul>
-                </template>
-              </div>
-            </section>
+                <button v-if="barMode === 'live' && liveTotal > 0" type="button" class="kind-reset"
+                  title="清零后重新累计" @click="resetLiveCounts">重置</button>
+              </template>
+            </WallKindBar>
+            <button type="button" class="records-entry" @click="openRecords('all')">
+              <ListChecks :size="16" />
+              <span class="records-entry__text">巡检记录 · 维修工单</span>
+              <span class="records-entry__count">{{ current.findings.length }} 条</span>
+              <span class="records-entry__arrow">查看明细 ›</span>
+            </button>
           </section>
         </div>
       </template>
@@ -681,6 +755,89 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
         </div>
       </section>
     </div>
+
+    <div v-if="recordModal" class="modal-layer" @click.self="recordModal = false">
+      <section v-if="current" class="modal-card record-modal" role="dialog" aria-modal="true" aria-label="巡检记录与维修工单">
+        <header class="record-modal__head">
+          <div class="review-nav">
+            <button :aria-pressed="tab === 'findings'" @click="tab = 'findings'; findingView = 'list'"><ListChecks :size="17" /> 巡检记录</button>
+            <button :aria-pressed="tab === 'orders'" @click="tab = 'orders'; orderId = ''"><Wrench :size="17" /> 维修工单</button>
+          </div>
+          <div v-if="manager" class="review-actions">
+            <a class="button" :href="webPath('/api/v1/wall/workflow/tasks/' + taskId + '/export')"><FileDown :size="16" /> 导出明细</a>
+            <a class="button" :href="webPath('/api/v1/wall/workflow/tasks/' + taskId + '/report')"><FileDown :size="16" /> 导出报告</a>
+          </div>
+          <button type="button" class="record-modal__close" aria-label="关闭" @click="recordModal = false"><X :size="18" /></button>
+        </header>
+              <div class="review-body record-modal__body">
+                <template v-if="tab === 'findings'">
+                  <div class="review-tools">
+                    <label>筛选<select v-model="filter" class="field">
+                      <option value="all">全部记录</option><option v-for="card in cards" :key="card.key" :value="card.key">{{ card.label }}</option><option value="dismissed">已排除</option>
+                    </select></label>
+                    <button v-if="manager" class="primary" :disabled="busy || !mayDraft" @click="draftPreview = true">生成工单</button>
+                    <button v-if="manager && currentFinding && selected.some(id => id !== currentFinding?.id)" class="button" :disabled="busy" @click="mergeFindings">合并到当前记录</button>
+                    <button v-if="manager && visibleFindings.length" class="button button--danger" :disabled="busy" @click="clearConfirm = true"><Trash2 :size="14" /> 一键清除</button>
+                  </div>
+                  <div v-if="draftPreview" class="draft-preview">
+                    <p>{{ current.task.building }} {{ current.task.facade }} · 已选 {{ selected.length }} 处确认缺陷</p>
+                    <div class="mt-2 flex gap-2"><button class="primary" :disabled="busy || !mayDraft" @click="draft">确认生成草稿</button><button class="button" @click="draftPreview = false">返回</button></div>
+                  </div>
+                  <div class="finding-layout" :data-view="findingView">
+                    <ul v-show="findingView === 'list'" class="record-list divide-y divide-slate-200" aria-label="巡检记录列表">
+                      <li v-for="finding in pagedFindings" :key="finding.id" class="record-row flex items-center gap-2">
+                        <input v-if="manager && ['pending','confirmed'].includes(finding.state)" v-model="selected" type="checkbox" :value="finding.id"
+                          :aria-label="'选择 ' + time(finding.evidence_time) + ' 的记录'" class="size-4 shrink-0 accent-teal-700" />
+                        <button class="flex min-w-0 flex-1 items-center gap-2 rounded-md p-1 text-left hover:bg-slate-50" @click="openFinding(finding)">
+                          <img v-if="finding.image_url" :src="finding.image_url" alt="" loading="lazy" class="h-8 w-12 shrink-0 rounded bg-slate-100 object-cover" />
+                          <span class="min-w-0 flex-1"><span class="block truncate text-sm font-medium">{{ kindLabels[finding.kind] || '缺陷' }} · {{ time(finding.evidence_time) }} · {{ finding.floor || '楼层待核实' }}</span><span class="block truncate text-xs text-slate-600">{{ labels[finding.state] }}<template v-if="finding.zone"> · {{ finding.zone }}</template></span></span>
+                        </button>
+                      </li>
+                      <li v-if="!visibleFindings.length" class="py-4 text-xs text-slate-600">{{ !run && !current.findings.length ? '还未检测。' : run?.state === 'completed' && !current.findings.length ? '本次已检测画面未发现疑似缺陷。' : '暂无符合条件的记录。' }}</li>
+                    </ul>
+                    <div v-if="visibleFindings.length > PAGE_SIZE" class="pager">
+                      <span class="pager-info">共 {{ visibleFindings.length }} 条 · 第 {{ findingPage + 1 }} / {{ findingPageCount }} 页</span>
+                      <button type="button" class="button" :disabled="findingPage === 0" @click="findingPage--">上一页</button>
+                      <button type="button" class="button" :disabled="findingPage >= findingPageCount - 1" @click="findingPage++">下一页</button>
+                    </div>
+                    <div v-if="currentFinding && findingView === 'detail'" class="finding-detail">
+                      <div class="detail-head"><button type="button" class="button" @click="findingView = 'list'"><ArrowLeft :size="14" /> 返回列表</button></div>
+                      <img v-if="currentFinding.image_url" :src="currentFinding.image_url" alt="缺陷检测截图" class="w-full rounded-md bg-slate-100 object-contain" />
+                      <p class="mt-1 text-xs text-slate-600">{{ kindLabels[currentFinding.kind] || '缺陷' }} · 视频 {{ localTime(currentFinding.evidence_time) }} · {{ labels[currentFinding.state] }}<template v-if="currentFinding.zone"> · {{ currentFinding.zone }}</template></p>
+                      <template v-if="manager">
+                        <label class="mt-2 block text-xs">缺陷类型<select v-model="kind" class="field"><option value="Crack">裂缝</option><option value="Seepage">渗水</option><option value="TileSpalling">面砖脱落</option></select></label>
+                        <label class="mt-2 block text-xs">楼层<input v-model.trim="floor" class="field" maxlength="60" placeholder="例如 3 层窗下" /></label>
+                        <label class="mt-2 block text-xs">位置或复核说明<textarea v-model.trim="note" class="field" maxlength="1500" rows="2" /></label>
+                        <div class="mt-2 flex flex-wrap gap-1.5">
+                          <button class="primary" :disabled="busy" @click="review(currentFinding, 'confirmed')">{{ currentFinding.state === 'confirmed' ? '保存复核' : '确认缺陷' }}</button>
+                          <button class="button" :disabled="busy" @click="review(currentFinding, 'dismissed')">排除</button>
+                          <button v-if="currentFinding.state === 'dismissed'" class="button" :disabled="busy" @click="review(currentFinding, 'pending')">恢复待复核</button>
+                        </div>
+                      </template>
+                    </div>
+                  </div>
+                </template>
+                <template v-else>
+                  <div v-if="order" class="order-scroll">
+                    <button type="button" class="button mb-2" @click="orderId = ''"><ArrowLeft :size="14" /> 返回工单列表</button>
+                    <WallWorkOrder :order="order" :findings="current.findings" :manager="manager" :busy="busy"
+                      @update="orderAction" @photo="orderPhoto" @seek="seek" />
+                  </div>
+                  <ul v-else class="record-list order-list divide-y divide-slate-200" aria-label="维修工单列表">
+                    <li v-for="item in current.orders" :key="item.id" class="record-row">
+                      <button class="order-row" type="button" @click="orderId = item.id">
+                        <span class="min-w-0"><strong class="block truncate text-sm">工单 {{ item.id.slice(0, 8) }} · {{ item.finding_ids.length }} 处</strong>
+                          <span v-if="item.assignee" class="block truncate text-xs text-slate-600">{{ item.assignee }}<template v-if="item.due_on"> · {{ item.due_on }} 截止</template></span>
+                        </span>
+                        <span class="wall-status" :data-tone="item.state === 'completed' ? 'green' : item.state === 'draft' ? undefined : 'blue'">{{ orderLabels[item.state] }}</span>
+                      </button>
+                    </li>
+                    <li v-if="!current.orders.length" class="py-4 text-sm text-slate-600">暂无维修工单。</li>
+                  </ul>
+                </template>
+              </div>
+      </section>
+    </div>
   </div>
 </template>
 
@@ -713,6 +870,14 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
   gap: .65rem;
 }
 .workspace-footage, .workspace-rail { min-width: 0; min-height: 0; padding: .6rem .75rem; display: flex; flex-direction: column; overflow: hidden; }
+.kind-bar-slot { flex: 0 0 auto; margin-bottom: .5rem; }
+.kind-toggle { display: inline-flex; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; }
+.kind-toggle button { padding: 2px 9px; font-size: 11px; line-height: 16px; color: #64748b; background: #fff; border: 0; cursor: pointer; }
+.kind-toggle button.active { background: #0f766e; color: #fff; }
+.kind-toggle button:disabled { color: #cbd5e1; cursor: not-allowed; background: #fff; }
+.kind-reset { font-size: 11px; color: #0f766e; background: none; border: 0; padding: 0 2px; cursor: pointer; text-decoration: underline; }
+.pager { display: flex; align-items: center; gap: .4rem; padding: .5rem .1rem .1rem; }
+.pager-info { font-size: 11px; color: #64748b; margin-right: auto; }
 .footage-head { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem; margin-bottom: .45rem; }
 .video-frame { flex: 1; min-width: 0; min-height: 250px; overflow: hidden; border-radius: 8px; background: #0b1624; }
 .workspace-video { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; }
@@ -752,6 +917,16 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
 .detail-head { display: flex; align-items: center; margin-bottom: .45rem; }
 .finding-detail img { max-height: 200px; }
 .modal-layer { position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center; justify-content: center; padding: 1.5rem; background: #0b1f2e78; }
+.records-entry { flex: 0 0 auto; display: flex; align-items: center; gap: .4rem; margin-top: .5rem; padding: .5rem .6rem; border: 1px solid var(--wall-line); border-radius: 8px; background: #fff; font-size: .8125rem; color: var(--wall-ink); cursor: pointer; }
+.records-entry:hover { border-color: #94a3b8; background: #f8fafc; }
+.records-entry__count { margin-left: auto; font-weight: 700; }
+.records-entry__arrow { color: #0f766e; font-size: .75rem; }
+.record-modal { width: min(940px, 100%); height: min(80vh, 80dvh); display: flex; flex-direction: column; overflow: hidden; }
+.record-modal__head { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding-bottom: .55rem; border-bottom: 1px solid var(--wall-line); }
+.record-modal__head .review-actions { margin-left: auto; display: flex; gap: .35rem; }
+.record-modal__close { border: 0; background: none; padding: 2px; color: #64748b; cursor: pointer; }
+.record-modal__close:hover { color: #0f172a; }
+.record-modal__body { flex: 1; min-height: 0; overflow: hidden; padding-top: .55rem; }
 .modal-card { width: min(760px, 100%); max-height: 80vh; max-height: 80dvh; overflow-y: auto; border-radius: 14px; background: #fff; padding: 1.25rem; box-shadow: 0 18px 48px #0b1f2e40; }
 .modal-card--assistant { width: min(560px, 100%); }
 .modal-card--confirm { width: min(440px, 100%); }

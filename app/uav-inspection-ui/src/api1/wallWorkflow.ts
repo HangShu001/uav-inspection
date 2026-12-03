@@ -69,13 +69,13 @@ export interface TaskDetail {
 
 export interface FrameDetectionResult {
   boxes: number[][]
-  detections?: { bbox: number[]; name: string; label: string }[]
+  detections?: { bbox: number[]; name: string; label: string; cn?: string; conf?: number }[]
   width: number
   height: number
   inference_ms: number
 }
 
-export interface ModelOption { id: string; name: string; ready?: boolean; reason?: string }
+export interface ModelOption { id: string; name: string; detail?: string; ready?: boolean; reason?: string }
 
 async function api<T>(path: string, method = 'GET', data?: unknown, signal?: AbortSignal) {
   const config = {

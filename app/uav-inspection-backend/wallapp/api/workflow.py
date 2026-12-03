@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from PIL import Image
 from pydantic import BaseModel, Field
-from datetime import date
+from datetime import date, datetime
 from functools import lru_cache
 from threading import Lock
 
@@ -137,7 +137,10 @@ def offset(task_id: str, payload: Offset, account=Depends(require_account)):
 def list_models(account=Depends(require_account)):
     versions = []
     if analysis.MODEL_PATH.is_file():
-        versions.append({'id': 'installed', 'name': '服务器 PT 权重',
+        # 权重是就地替换的（同名文件），页面上看不出换了没有，所以把体积和修改时间带出去
+        stat = analysis.MODEL_PATH.stat()
+        detail = f'{stat.st_size / 1048576:.1f} MB · {datetime.fromtimestamp(stat.st_mtime):%m-%d %H:%M}'
+        versions.append({'id': 'installed', 'name': '服务器 PT 权重', 'detail': detail,
                          'ready': inference_dependencies_available(),
                          'reason': '' if inference_dependencies_available() else '服务器尚未安装 PT 推理依赖'})
     for metadata in sorted(analysis.MODEL_DIR.glob('*.json')):
@@ -570,6 +573,8 @@ def detect_preview(payload: LiveFrame):
         predict = preview_predictor(version)
         detections = [
             {'bbox': item['bbox'], 'name': item['name'],
+             'cn': item.get('cn', ''),
+             'conf': round(float(item.get('conf') or 0), 3),
              'label': KIND_LABELS.get(item['name'], item.get('cn') or item['name'])}
             for item in predict(frame, 1 - payload.sensitivity, 0.45)
         ]
