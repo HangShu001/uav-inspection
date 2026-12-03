@@ -38,7 +38,7 @@ export interface Finding {
 
 export interface Run {
   id: string
-  state: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  state: 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
   model: string
   position: number
   coverage: number
@@ -69,7 +69,7 @@ export interface TaskDetail {
 
 export interface FrameDetectionResult {
   boxes: number[][]
-  detections?: { bbox: number[]; name: string; label: string; cn?: string; conf?: number }[]
+  detections?: { bbox: number[]; name: string; label: string; cn?: string; conf?: number; trackId?: string }[]
   width: number
   height: number
   inference_ms: number
@@ -105,8 +105,12 @@ export const wallWorkflow = {
   subtitle: (id: string, file: File) => api('/tasks/' + id + '/subtitle', 'PUT', fileForm(file)),
   offset: (id: string, seconds: number) => api('/tasks/' + id + '/subtitle-offset', 'PUT', { seconds }),
   run: (id: string, model: string, sensitivity: number, mode: 'sample' | 'all', iou: number) =>
-    api('/tasks/' + id + '/runs', 'POST', { model, sensitivity, mode, iou }),
+    api<{ id: string }>('/tasks/' + id + '/runs', 'POST', { model, sensitivity, mode, iou }),
   cancel: (id: string, run: string) => api('/tasks/' + id + '/runs/' + run + '/cancel', 'POST'),
+  pause: (id: string, run: string) => api('/tasks/' + id + '/runs/' + run + '/pause', 'POST'),
+  resume: (id: string, run: string) => api('/tasks/' + id + '/runs/' + run + '/resume', 'POST'),
+  seekRun: (id: string, run: string, seconds: number) =>
+    api('/tasks/' + id + '/runs/' + run + '/seek', 'POST', { seconds }),
   review: (id: string, finding: Finding, state: FindingState, floor: string, note: string, kind?: string) =>
     api('/tasks/' + id + '/findings/' + finding.id, 'PATCH', { state, floor, note, kind }),
   merge: (id: string, into: string, ids: string[]) =>

@@ -9,7 +9,7 @@ import WallKindBar from '../components/wall/WallKindBar.vue'
 import WallLocationMap from '../components/wall/WallLocationMap.vue'
 import WallWorkOrder from '../components/wall/WallWorkOrder.vue'
 import { findTelemetry, parseSrt, type TelemetryFrame } from '../utils/srtParser'
-import { normalizeKindCounts } from '../utils/wallKinds'
+import { normalizeKindCounts, wallKindColor, wallKindLabel } from '../utils/wallKinds'
 import { webPath } from '../utils/webroot'
 import { uploadInspection, wallError, wallWorkflow, type CountKey, type Finding, type FindingState, type FrameDetectionResult,
   type ModelOption, type OrderAction, type Task, type TaskDetail } from '../api1/wallWorkflow'
@@ -51,6 +51,7 @@ const previewBusy = ref(false)
 let previewEpoch = 0
 let previewAbort: AbortController | undefined
 let previewTimer: number | undefined
+let lastPreviewAt = 0
 
 function clearPreview() {
   previewEpoch++
@@ -64,16 +65,17 @@ function onSeeked() {
     resetLiveCounts()
     barMode.value = 'record'
   }
+  // 本轮分析在跑/暂停时，拖动视频即从该时间点继续推理。
+  void seekAnalysis(videoTime.value)
 }
-let lastPreviewAt = 0
 async function detectPlayback() {
   const player = video.value
   if (!manager.value || !player || player.paused || player.seeking ||
       player.readyState < 2 || previewBusy.value || !model.value ||
       selectedModel.value?.ready === false) return
-  // 离线分析在跑时不禁用实时检测（禁用了播放中就完全没有框），改为降频，
-  // 避免两个推理线程抢 CPU；后台分析占锁时后端会回 429，这里静默跳过。
-  if (analyzing.value && Date.now() - lastPreviewAt < 600) return
+  // 分析期间也要有框：实时抽帧降到 1.5 秒一次，避免和后端推理抢满 CPU；
+  // 框的来源是本帧预览，统计数字仍统一用后端分析结果，不会两套数打架。
+  if (runActive.value && Date.now() - lastPreviewAt < 1500) return
   lastPreviewAt = Date.now()
   const epoch = previewEpoch
   const id = taskId.value
@@ -127,47 +129,85 @@ const findingView = ref<'list' | 'detail'>('list')
 
 const labels: Record<FindingState, string> = { pending: '待复核', confirmed: '已确认', dismissed: '已排除', merged: '已合并' }
 const orderLabels = { draft: '草稿', assigned: '待接单', in_progress: '维修中', review: '待验收', completed: '已完成', cancelled: '已取消' }
-const kindLabels: Record<string, string> = { Crack: '裂缝', Seepage: '渗水', TileSpalling: '面砖脱落' }
 const cards = [
   { key: 'pending', label: '疑似待复核', icon: SearchCheck },
   { key: 'confirmed', label: '已确认缺陷', icon: ClipboardCheck },
   { key: 'assigned', label: '已派单', icon: Wrench },
   { key: 'completed', label: '已修复', icon: CircleCheck },
 ] as const
-const runStates = { queued: '等待分析', running: '正在分析', completed: '分析完成', failed: '分析未完成', cancelled: '分析已停止' }
+const runStates = { queued: '等待分析', running: '正在分析', paused: '已暂停', completed: '分析完成', failed: '分析未完成', cancelled: '分析已停止' }
 const run = computed(() => current.value?.runs[0])
 const analyzing = computed(() => run.value?.state === 'running' || run.value?.state === 'queued')
+// paused 是本轮分析挂起，不是历史结果：进度条要保留，不能像取消那样清零。
+const paused = computed(() => run.value?.state === 'paused')
+const runActive = computed(() => analyzing.value || paused.value)
 const currentFinding = computed(() => current.value?.findings.find(item => item.id === findingId.value))
 const order = computed(() => current.value?.orders.find(item => item.id === orderId.value))
 const manager = computed(() => current.value?.can_manage ?? false)
+// 分析在跑时只算本轮产生的记录：上一轮要等本轮完整跑完才会被 supersede，
+// 否则分析过程中新旧混在一起，数字会先叠加再回落，看着就像又在重复计数。
+const scopedFindings = computed(() => {
+  const list = current.value?.findings ?? []
+  const active = run.value && runActive.value ? run.value.id : ''
+  return active ? list.filter(item => item.run_id === active) : list
+})
 // 类别分布按巡检记录统计，排除已排除/已合并的记录，口径与下方日志列表一致。
 const kindCounts = computed(() => {
   const counts: Record<string, number> = {}
-  for (const finding of current.value?.findings ?? []) {
+  for (const finding of scopedFindings.value) {
     if (finding.state === 'dismissed' || finding.state === 'merged') continue
     counts[finding.kind] = (counts[finding.kind] || 0) + 1
   }
   return normalizeKindCounts(counts)
 })
 
-// 播放中的实时累加：同一处缺陷会在连续帧里反复被检出，这里做简化跟踪去重，
-// 否则每 500 ms 累加一次，10 秒就能把 3 处刷成 60 处。
-const LIVE_TRACK_TTL = 16          // 抽帧约 500 ms 一次，16 帧≈8 秒内视为同一目标
+// 卡片里最多显示 3 条实时目标，固定高度不滚动；点整张卡片仍走弹窗看全量明细。
+const RECENT_PREVIEW_LIMIT = 3
+
+// 播放中的实时累加：同一处缺陷在连续帧里会被反复检出，必须靠跨帧 ID 去重，
+// 否则每 250 ms 累加一次，10 秒就能把 3 处刷成 120 处。
+// 稳定 ID 由这里的跟踪器分配（后端 detect_preview 是无状态逐帧推理，不产 ID）：
+//  - 新目标 -> 新 ID（T1、T2…）并计数 +1；后续帧匹配到同一 ID -> 复用，不计数；
+//  - 匹配用归一化坐标（0~1），镜头移动/画面缩放仍能对上同一处；
+//  - TTL 按视频时间，不按抽帧数，也不按墙钟：暂停/后台节流都不会误清。
+// 短片（如 30 秒）里一处缺陷离开画面又回来，仍算同一处；长片用固定窗口避免远处误并。
+const LIVE_TRACK_TTL_SHORT = 30
+const LIVE_TRACK_TTL_LONG = 12
+const liveTtlSec = computed(() => (current.value?.task.duration ?? 0) <= 60
+  ? LIVE_TRACK_TTL_SHORT : LIVE_TRACK_TTL_LONG)
+type LiveTrack = {
+  id: string; name: string; nx: number; ny: number; nw: number; nh: number;
+  bbox: number[]; firstVideoSec: number; lastVideoSec: number
+}
 const liveCounts = ref<Record<string, number>>({ Crack: 0, Seepage: 0, TileSpalling: 0, Hollowing: 0 })
-let liveTracks: { name: string; cx: number; cy: number; w: number; h: number; bbox: number[]; lastFrame: number }[] = []
-let liveFrame = 0
+// 必须是 ref：卡片要实时显示当前检出的目标，切任务时也要能整体重置并驱动视图刷新。
+const liveTracks = ref<LiveTrack[]>([])
+let nextTrackId = 1
 
 function resetLiveCounts() {
-  liveTracks = []
-  liveFrame = 0
+  liveTracks.value = []
+  nextTrackId = 1
   liveCounts.value = { Crack: 0, Seepage: 0, TileSpalling: 0, Hollowing: 0 }
 }
 
-function boxMetrics(bbox: number[]) {
+// 九宫格分区：与后端 finding_zone 同口径，用于卡片里说明「第几块」。
+const ZONE_ROWS = ['上部', '中部', '下部']
+const ZONE_COLS = ['左侧', '中央', '右侧']
+function zoneOf(track: LiveTrack): string {
+  return ZONE_ROWS[Math.min(2, Math.floor(track.ny * 3))] + ZONE_COLS[Math.min(2, Math.floor(track.nx * 3))]
+}
+// 卡片只显示本次播放最近检出的 3 个目标，按首次检出的视频时间倒序。
+const recentLiveTargets = computed(() => [...liveTracks.value]
+  .sort((a, b) => b.firstVideoSec - a.firstVideoSec)
+  .slice(0, RECENT_PREVIEW_LIMIT)
+  .map(track => ({ ...track, zone: zoneOf(track) })))
+
+function boxMetrics(bbox: number[], width: number, height: number) {
   const [x1, y1, x2, y2] = bbox
   const w = Math.max(1, x2 - x1)
   const h = Math.max(1, y2 - y1)
-  return { cx: x1 + w / 2, cy: y1 + h / 2, w, h }
+  return { nx: (x1 + w / 2) / Math.max(1, width), ny: (y1 + h / 2) / Math.max(1, height),
+    nw: w / Math.max(1, width), nh: h / Math.max(1, height) }
 }
 
 function boxIou(a: number[], b: number[]) {
@@ -182,30 +222,39 @@ function boxIou(a: number[], b: number[]) {
 }
 
 function accumulateLive(frame: FrameDetectionResult) {
-  liveFrame += 1
-  liveTracks = liveTracks.filter(track => liveFrame - track.lastFrame <= LIVE_TRACK_TTL)
+  // 视频时间为准：暂停时 currentTime 不动，track 不会因墙钟流逝被误删。
+  const at = video.value?.currentTime ?? 0
+  const ttl = liveTtlSec.value
+  liveTracks.value = liveTracks.value.filter(track => at - track.lastVideoSec <= ttl)
   const used = new Set<number>()
+  const width = frame.width || 640
+  const height = frame.height || 360
   const detections = (frame.detections ?? []).filter(det =>
     det.bbox.length === 4 && det.bbox.every(Number.isFinite))
   for (const det of [...detections].sort((a, b) => (b.conf ?? 0) - (a.conf ?? 0))) {
-    const m = boxMetrics(det.bbox)
+    const m = boxMetrics(det.bbox, width, height)
     let bestIndex = -1
     let bestScore = -Infinity
-    liveTracks.forEach((track, index) => {
+    liveTracks.value.forEach((track, index) => {
       if (track.name !== det.name || used.has(index)) return
       const iou = boxIou(det.bbox, track.bbox)
-      const centerDist = Math.hypot(m.cx - track.cx, m.cy - track.cy)
-      const sizeRef = Math.max(18, m.w, m.h, track.w, track.h)
-      // 同一目标判据：框重叠或中心足够近（框会随镜头轻微漂移）
-      if (iou < 0.12 && centerDist > sizeRef * 0.85) return
-      const score = iou * 3 - centerDist / sizeRef - (liveFrame - track.lastFrame) * 0.02
+      // 归一化中心距：与分辨率、缩放无关；sizeRef 用归一化框尺寸。
+      const dist = Math.hypot(m.nx - track.nx, m.ny - track.ny)
+      const sizeRef = Math.max(0.03, m.nw, m.nh, track.nw, track.nh)
+      if (iou < 0.10 && dist > sizeRef * 0.9) return
+      const score = iou * 3 - dist / sizeRef - (at - track.lastVideoSec) * 0.01
       if (score > bestScore) { bestScore = score; bestIndex = index }
     })
     if (bestIndex >= 0) {
       used.add(bestIndex)
-      liveTracks[bestIndex] = { name: det.name, ...m, bbox: det.bbox, lastFrame: liveFrame }
+      const track = liveTracks.value[bestIndex]
+      track.nx = m.nx; track.ny = m.ny; track.nw = m.nw; track.nh = m.nh
+      track.bbox = det.bbox; track.lastVideoSec = at
+      det.trackId = track.id                       // 回灌给画框，同 ID 显示同一编号
     } else {
-      liveTracks.push({ name: det.name, ...m, bbox: det.bbox, lastFrame: liveFrame })
+      const id = 'T' + nextTrackId++
+      liveTracks.value.push({ id, name: det.name, ...m, bbox: det.bbox, firstVideoSec: at, lastVideoSec: at })
+      det.trackId = id
       liveCounts.value[det.name] = (liveCounts.value[det.name] || 0) + 1
     }
   }
@@ -221,7 +270,19 @@ watch(liveTotal, (total, previous) => {
   if (total > 0 && previous === 0) barMode.value = 'live'
 })
 const barCounts = computed(() => barMode.value === 'live' ? liveCounts.value : kindCounts.value)
-const barHint = computed(() => barMode.value === 'live' ? '本次播放累计' : '离线分析结果')
+const barHint = computed(() => {
+  if (analyzing.value) return '分析进行中'
+  if (paused.value) return '分析已暂停'
+  return barMode.value === 'live' ? '本次播放累计' : '离线分析结果'
+})
+
+// 分析在跑时统计切回「记录」口径，避免出现两套数字并排。
+watch(analyzing, running => {
+  if (running) {
+    barMode.value = 'record'
+    clearPreview()
+  }
+})
 const telemetry = computed(() => {
   const at = videoTime.value - (current.value?.task.offset || 0)
   const frame = findTelemetry(frames.value, at)
@@ -244,9 +305,9 @@ const visibleFindings = computed(() => {
   if (filter.value === 'assigned' || filter.value === 'completed') {
     const ids = new Set(detail.orders.filter(order => filter.value === 'completed'
       ? order.state === 'completed' : ['assigned', 'in_progress', 'review'].includes(order.state)).flatMap(order => order.finding_ids))
-    return detail.findings.filter(finding => ids.has(finding.id))
+    return scopedFindings.value.filter(finding => ids.has(finding.id))
   }
-  return detail.findings.filter(finding => filter.value === 'all' ? finding.state !== 'merged' : finding.state === filter.value)
+  return scopedFindings.value.filter(finding => filter.value === 'all' ? finding.state !== 'merged' : finding.state === filter.value)
 })
 // 逐帧分析一个任务能产出上千条记录，全量渲染会卡；按页切，一页 50 条。
 const PAGE_SIZE = 50
@@ -258,8 +319,46 @@ watch([filter, taskId], () => { findingPage.value = 0 })
 watch(findingPageCount, count => { if (findingPage.value > count - 1) findingPage.value = count - 1 })
 const mayDraft = computed(() => selected.value.length > 0 &&
   selected.value.every(id => current.value?.findings.find(finding => finding.id === id)?.state === 'confirmed'))
-const covered = computed(() => run.value && current.value?.task.duration
-  ? Math.min(100, Math.round(run.value.coverage / current.value.task.duration * 100)) : null)
+// 进度条按用户要求直接映射视频播放位置：视频到 3:42/6:41，分析条就走 3:42。
+// 后端 coverage 仍是实际已推理时长（会受 CPU 速度影响），不再拿它画条；
+// 否则暂停在 3:42 时条子还停在 0:00，看着就像进度丢了。
+const videoDuration = computed(() => current.value?.task.duration
+  || (Number.isFinite(video.value?.duration) ? video.value!.duration : 0))
+const covered = computed(() => runActive.value && videoDuration.value > 0
+  ? Math.min(100, Math.round(videoTime.value / videoDuration.value * 100)) : null)
+
+// 分析期间的第二个框源：直接取本轮 findings 里时间上覆盖当前帧的记录。
+// 这样即使实时抽帧被节流，画面里也一直有框，且框就是后端真正写库的那些缺陷。
+const ANALYSIS_BOX_TTL = 2.5
+const overlayTick = ref(0)
+let overlayTimer: number | undefined
+const analysisOverlayFrame = computed<FrameDetectionResult | null>(() => {
+  void overlayTick.value // 暂停时 videoTime 不动，靠这个心跳让 overlay 不淡出
+  if (!runActive.value) return null
+  const at = videoTime.value
+  const items = scopedFindings.value.filter(finding =>
+    ['pending', 'confirmed'].includes(finding.state) &&
+    finding.bbox?.length === 4 && finding.bbox.every(Number.isFinite) &&
+    finding.first_time - 0.3 <= at && at <= finding.last_time + ANALYSIS_BOX_TTL)
+  if (!items.length) return null
+  return {
+    boxes: items.map(finding => finding.bbox),
+    detections: items.map(finding => ({
+      bbox: finding.bbox, name: finding.kind, label: wallKindLabel(finding.kind),
+      cn: wallKindLabel(finding.kind), conf: finding.score,
+      trackId: 'F' + finding.id.slice(0, 4),
+    })),
+    width: video.value?.videoWidth || 640,
+    height: video.value?.videoHeight || 360,
+    inference_ms: 0,
+  }
+})
+// 预览帧有框就用预览；空帧或过期时退回分析 findings，保证检测期间始终有框。
+const overlayFrame = computed(() => {
+  const frame = preview.value
+  if (frame && ((frame.detections?.length ?? 0) > 0 || frame.boxes.length > 0)) return frame
+  return analysisOverlayFrame.value
+})
 
 function validCoordinate(frame: TelemetryFrame) {
   return frame.gpsAvailable === true && Number.isFinite(frame.latitude) && Number.isFinite(frame.longitude) &&
@@ -295,15 +394,108 @@ async function refreshModels() {
   modelUploadHint.value = data.upload_hint || ''
   if (!models.value.some(item => item.id === model.value)) model.value = models.value.find(item => item.ready !== false)?.id || models.value[0]?.id || ''
 }
-// 点「开始检测」的语义是「我要看检测过程」，所以起分析的同时把视频播起来；
-// 浏览器若因自动播放策略拒绝，静默忽略，不影响分析本身。
-async function startDetection() {
-  await wallWorkflow.run(taskId.value, model.value, sensitivity.value, mode.value, iou.value)
+// 起一轮分析。seconds>0 时让分析解码位置对齐视频当前位置（点播放器播放的场景）。
+let starting = false
+async function launchAnalysis(seconds: number) {
+  const created = await wallWorkflow.run(taskId.value, model.value, sensitivity.value, mode.value, iou.value)
+  if (seconds > 0 && created?.id) await wallWorkflow.seekRun(taskId.value, created.id, seconds)
   await refresh()
+}
+
+// 点「开始检测」的语义是「我要看检测过程」：视频与分析同时起跑，并且同节奏。
+// 关键在顺序 —— play() 必须赶在第一个 await 之前调用，否则浏览器判定已脱离用户手势，
+// 自动播放会被拒（这正是之前「点了开始检测，视频却不动」的原因）。
+async function startDetection() {
+  const player = video.value
+  resetLiveCounts()
+  barMode.value = 'record'
+  starting = true
   try {
-    await video.value?.play()
+    if (player) {
+      if (Number.isFinite(player.duration)) player.currentTime = 0
+      // play() 抢在第一个 await 之前：await 之后浏览器判定脱离用户手势，自动播放会被拒
+      player.play().catch(() => { /* 自动播放被拦截时保持暂停，用户手动点播放即可 */ })
+    }
+    await launchAnalysis(0)
+  } finally {
+    starting = false
+  }
+}
+
+// 用户直接点播放器播放时，按钮状态也要跟着进分析态；不等价于「开始检测」的归零，
+// 而是从当前视频位置起跑，避免一点播放就跳回 0:00。
+async function startDetectionFromVideo() {
+  if (starting || !model.value || selectedModel.value?.ready === false) return
+  starting = true
+  try {
+    resetLiveCounts()
+    barMode.value = 'record'
+    await launchAnalysis(videoTime.value)
+    notice.value = '视频播放中，检测同步开始。'
   } catch {
-    /* 自动播放被浏览器拦截时保持暂停，用户手动点播放即可 */
+    /* 起轮失败按普通播放继续，错误由接口层提示 */
+  } finally {
+    starting = false
+  }
+}
+
+// 刷新或切换任务后视频回到起点，和「开始检测」按钮的归零保持一致
+function resetVideoPosition() {
+  videoTime.value = 0
+  if (video.value) video.value.currentTime = 0
+}
+
+// 视频暂停 = 检测挂起。注意不是取消：取消会把进度和本轮记录一起作废，
+// 恢复播放时只能从头再跑，用户看到的就是「暂停一下进度清零」。
+// 播放到结尾（ended）不算用户暂停，那轮分析应当正常收尾。
+let pausing = false
+let resuming = false
+async function pauseDetection() {
+  if (video.value?.ended) return
+  if (!analyzing.value || !run.value || pausing) return
+  pausing = true
+  try {
+    await wallWorkflow.pause(taskId.value, run.value.id)
+    await refresh()
+    notice.value = '视频已暂停，检测同步暂停；进度已保留。'
+  } catch {
+    /* 分析已结束，忽略 */
+  } finally {
+    pausing = false
+  }
+}
+async function resumeDetection() {
+  if (!paused.value || !run.value || resuming) return
+  resuming = true
+  try {
+    await wallWorkflow.resume(taskId.value, run.value.id)
+    await refresh()
+    notice.value = '视频继续播放，检测从暂停处恢复。'
+  } catch {
+    /* 分析已结束或被取消，忽略 */
+  } finally {
+    resuming = false
+  }
+}
+// play 事件统一入口：暂停态先恢复；没有本轮分析就直接起一轮，保证按钮状态跟着变。
+function onPlay() {
+  if (paused.value) void resumeDetection()
+  else if (!runActive.value) void startDetectionFromVideo()
+  void detectPlayback()
+}
+async function resumeFromPause() {
+  // 和 startDetection 同理：play() 必须赶在第一个 await 之前，保住用户手势。
+  video.value?.play().catch(() => { /* 自动播放被拦截时由用户手动点播放 */ })
+  await resumeDetection()
+}
+// 拖动视频后本轮分析从同一时间点继续；暂停状态下也立即改好解码位置，等恢复播放接着跑。
+async function seekAnalysis(seconds: number) {
+  if (!runActive.value || !run.value) return
+  try {
+    await wallWorkflow.seekRun(taskId.value, run.value.id, seconds)
+    await refresh()
+  } catch {
+    /* 分析已结束或被取消，忽略 */
   }
 }
 async function act(operation: () => Promise<void>, success?: string) {
@@ -320,6 +512,9 @@ async function act(operation: () => Promise<void>, success?: string) {
     busy.value = false
   }
 }
+// 页面刷新后两个状态都归零：未完成的检测轮次作废，按钮回到「开始检测」，视频不自动播。
+// 只管首次加载，之后在同一个会话里切任务不该把别处正在跑的分析也取消掉。
+let bootstrapped = false
 watch(taskId, async id => {
   current.value = null
   frames.value = []
@@ -335,6 +530,16 @@ watch(taskId, async id => {
   if (id) {
     try {
       const data = await refresh(id)
+      if (!bootstrapped) {
+        bootstrapped = true
+        const active = data?.runs?.find(item => ['running', 'queued', 'paused'].includes(item.state))
+        if (active) {
+          try {
+            await wallWorkflow.cancel(id, active.id)
+            await refresh(id)
+          } catch { /* 该轮已结束，按现状显示 */ }
+        }
+      }
       const requestedOrder = data?.orders.find(item => item.id === route.query.order)
       if (id === taskId.value && id === route.query.task && requestedOrder) {
         orderId.value = requestedOrder.id
@@ -363,7 +568,14 @@ async function loadSubtitle(url: string | null | undefined) {
 watch(() => current.value?.task.subtitle_url, loadSubtitle)
 function handleKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape') return
+  // 按栈序关闭：先关最上层的确认框，再关详情弹窗/弹层。
   if (clearConfirm.value) clearConfirm.value = false
+  else if (draftPreview.value) draftPreview.value = false
+  else if (recordModal.value) {
+    if (findingView.value === 'detail') findingView.value = 'list'
+    else if (orderId.value) orderId.value = ''
+    else recordModal.value = false
+  }
   else if (showUpload.value) showUpload.value = false
   else if (assistantOpen.value) assistantOpen.value = false
 }
@@ -382,6 +594,7 @@ onMounted(async () => {
     if (taskId.value && !busy.value) void refresh().catch(() => {})
   }, 3000)
   previewTimer = window.setInterval(() => { void detectPlayback() }, 250)
+  overlayTimer = window.setInterval(() => { overlayTick.value++ }, 500)
 })
 onUnmounted(() => {
   stopped = true
@@ -389,6 +602,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
   clearInterval(pollTimer)
   clearInterval(previewTimer)
+  clearInterval(overlayTimer)
   clearPreview()
   uploadAbort.value?.abort()
 })
@@ -505,13 +719,24 @@ function orderPhoto(kind: 'before' | 'after', file: File) {
   }, '照片已保存。')
 }
 const recordModal = ref(false)
-// 记录列表移进弹窗：点顶部卡片或右侧入口都走这里，不再滚动整页去找面板
-function openRecords(value: typeof filter.value = 'all') {
+const recordLoading = ref(false)
+// 记录列表移进弹窗：点顶部卡片或右侧入口都走这里，不再滚动整页去找面板。
+// 切任务后 current 会先被置空再异步拉取；若此时点卡片，必须等详情到位，
+// 否则弹窗 v-if="current" 不成立，只剩一层空遮罩。
+async function openRecords(value: typeof filter.value = 'all') {
   filter.value = value
   tab.value = 'findings'
   findingView.value = 'list'
   findingPage.value = 0
   recordModal.value = true
+  if (!current.value || current.value.task.id !== taskId.value) {
+    recordLoading.value = true
+    try {
+      if (taskId.value) await refresh(taskId.value)
+    } finally {
+      recordLoading.value = false
+    }
+  }
 }
 function changeFilter(value: typeof filter.value, reveal = false) {
   if (reveal) {
@@ -627,24 +852,29 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
             <div class="video-frame relative">
               <video :key="current.task.id" ref="video" :src="current.task.video_url" controls playsinline preload="metadata"
                 class="workspace-video"
-                @timeupdate="videoTime = video?.currentTime || 0" @seeking="clearPreview" @seeked="onSeeked" @pause="clearPreview" @play="detectPlayback" @error="videoError = true; clearPreview()" />
-              <WallDetectionOverlay :frame="preview" />
+                @loadedmetadata="resetVideoPosition" @timeupdate="videoTime = video?.currentTime || 0" @seeking="clearPreview" @seeked="onSeeked" @pause="clearPreview(); pauseDetection()" @play="onPlay" @error="videoError = true; clearPreview()" />
+              <WallDetectionOverlay :frame="overlayFrame" />
             </div>
             <div class="footage-controls">
               <div v-if="manager" class="control-row">
                 <span v-if="preview">本帧 {{ preview.boxes.length }} 处疑似 · 推理 {{ preview.inference_ms }} ms</span>
-                <span v-else>{{ previewBusy ? '正在分析画面…' : '播放视频后逐帧检测' }}</span>
+                <span v-else>{{ analyzing ? '分析进行中，暂停视频会同步暂停检测' : (paused ? '分析已暂停，拖动或播放视频会从该处继续' : (previewBusy ? '正在分析画面…' : '播放视频后逐帧检测')) }}</span>
               </div>
               <p v-if="previewError" class="text-red-800" role="alert">{{ previewError }}</p>
               <p v-if="videoError" class="text-red-800">浏览器无法播放这个文件。请尝试使用 MP4 格式的视频。</p>
               <div v-if="manager" class="control-stack">
                 <div v-if="run" class="text-slate-700">
-                  <p>{{ time(run.coverage) }} 已分析<span v-if="current.task.duration"> / {{ time(current.task.duration) }} 视频</span> · {{ run.frame_count }} 帧</p>
-                  <progress v-if="covered !== null" :value="covered" max="100" aria-label="已分析时长" class="mt-1 w-full" />
+                  <p v-if="analyzing">视频 {{ time(videoTime) }} / {{ time(videoDuration) }} · {{ run.frame_count }} 帧</p>
+                  <p v-else-if="paused">分析已暂停 · 视频 {{ time(videoTime) }} / {{ time(videoDuration) }} · {{ run.frame_count }} 帧</p>
+                  <p v-else>上次分析至 {{ time(run.coverage) }} · {{ run.frame_count }} 帧</p>
+                  <progress v-if="covered !== null" :value="covered" max="100" aria-label="分析进度（视频时间）" class="mt-1 w-full" />
                   <p v-if="run.error" class="mt-1 text-red-800">{{ run.error }}</p>
                 </div>
                 <div v-if="analyzing && run">
                   <button class="button" :disabled="busy" @click="act(async () => { await wallWorkflow.cancel(taskId, run!.id); await refresh() }, '已停止分析。')">停止分析</button>
+                </div>
+                <div v-else-if="paused && run">
+                  <button class="button" :disabled="busy" @click="act(resumeFromPause, '视频继续播放，检测已恢复。')">继续检测</button>
                 </div>
                 <details v-else class="detection-settings">
                   <summary class="cursor-pointer font-semibold"><SlidersHorizontal :size="15" class="mr-1 inline-block align-[-2px]" />检测设置</summary>
@@ -663,7 +893,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                     <button type="button" class="button" :disabled="busy" @click="saveOffset(0)">恢复</button>
                   </form>
                 </details>
-                <button v-if="!analyzing" class="primary" :disabled="busy || !model || selectedModel?.ready === false"
+                <button v-if="!runActive" class="primary" :disabled="busy || !model || selectedModel?.ready === false"
                   @click="act(startDetection, '分析已开始，视频已开始播放。')">开始检测</button>
                 <p v-if="!model" class="text-slate-600">开始检测前，请在检测设置中添加模型。</p>
               </div>
@@ -697,11 +927,22 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                   title="清零后重新累计" @click="resetLiveCounts">重置</button>
               </template>
             </WallKindBar>
-            <button type="button" class="records-entry" @click="openRecords('all')">
-              <ListChecks :size="16" />
-              <span class="records-entry__text">巡检记录 · 维修工单</span>
-              <span class="records-entry__count">{{ current.findings.length }} 条</span>
-              <span class="records-entry__arrow">查看明细 ›</span>
+            <button type="button" class="records-entry records-entry--preview" @click="openRecords('all')">
+              <span class="records-entry__head">
+                <ListChecks :size="16" />
+                <span class="records-entry__text">巡检记录 · 维修工单</span>
+                <span class="records-entry__count">{{ scopedFindings.length }} 条</span>
+                <span class="records-entry__arrow">查看明细 ›</span>
+              </span>
+              <span v-if="recentLiveTargets.length" class="records-entry__recent">
+                <span v-for="item in recentLiveTargets" :key="item.id" class="records-entry__row">
+                  <span class="records-entry__dot" :style="{ background: wallKindColor(item.name) }" aria-hidden="true" />
+                  <span class="records-entry__kind">{{ item.id }}</span>
+                  <span class="records-entry__time">{{ time(item.firstVideoSec) }}</span>
+                  <span class="records-entry__state">{{ item.zone }}</span>
+                </span>
+              </span>
+              <span v-else class="records-entry__empty">{{ analyzing ? '分析进行中，完成后在弹窗查看明细' : (paused ? '分析已暂停，进度与本轮记录已保留' : '播放视频后显示实时检出目标，点此查看巡检明细') }}</span>
             </button>
           </section>
         </div>
@@ -757,7 +998,11 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
     </div>
 
     <div v-if="recordModal" class="modal-layer" @click.self="recordModal = false">
-      <section v-if="current" class="modal-card record-modal" role="dialog" aria-modal="true" aria-label="巡检记录与维修工单">
+      <section v-if="recordLoading || !current" class="modal-card modal-card--confirm" role="status" aria-label="正在读取巡检记录">
+        <p>{{ recordLoading ? '正在读取巡检记录…' : '任务详情尚未加载，请稍后重试。' }}</p>
+        <div class="modal-actions"><button type="button" class="button" @click="recordModal = false">关闭</button></div>
+      </section>
+      <section v-else class="modal-card record-modal" role="dialog" aria-modal="true" aria-label="巡检记录与维修工单">
         <header class="record-modal__head">
           <div class="review-nav">
             <button :aria-pressed="tab === 'findings'" @click="tab = 'findings'; findingView = 'list'"><ListChecks :size="17" /> 巡检记录</button>
@@ -790,10 +1035,10 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                           :aria-label="'选择 ' + time(finding.evidence_time) + ' 的记录'" class="size-4 shrink-0 accent-teal-700" />
                         <button class="flex min-w-0 flex-1 items-center gap-2 rounded-md p-1 text-left hover:bg-slate-50" @click="openFinding(finding)">
                           <img v-if="finding.image_url" :src="finding.image_url" alt="" loading="lazy" class="h-8 w-12 shrink-0 rounded bg-slate-100 object-cover" />
-                          <span class="min-w-0 flex-1"><span class="block truncate text-sm font-medium">{{ kindLabels[finding.kind] || '缺陷' }} · {{ time(finding.evidence_time) }} · {{ finding.floor || '楼层待核实' }}</span><span class="block truncate text-xs text-slate-600">{{ labels[finding.state] }}<template v-if="finding.zone"> · {{ finding.zone }}</template></span></span>
+                          <span class="min-w-0 flex-1"><span class="block truncate text-sm font-medium">{{ wallKindLabel(finding.kind) }} · {{ time(finding.evidence_time) }} · {{ finding.floor || '楼层待核实' }}</span><span class="block truncate text-xs text-slate-600">{{ labels[finding.state] }}<template v-if="finding.zone"> · {{ finding.zone }}</template></span></span>
                         </button>
                       </li>
-                      <li v-if="!visibleFindings.length" class="py-4 text-xs text-slate-600">{{ !run && !current.findings.length ? '还未检测。' : run?.state === 'completed' && !current.findings.length ? '本次已检测画面未发现疑似缺陷。' : '暂无符合条件的记录。' }}</li>
+                      <li v-if="!visibleFindings.length" class="py-4 text-xs text-slate-600">{{ !run && !scopedFindings.length ? '还未检测。' : run?.state === 'completed' && !scopedFindings.length ? '本次已检测画面未发现疑似缺陷。' : '暂无符合条件的记录。' }}</li>
                     </ul>
                     <div v-if="visibleFindings.length > PAGE_SIZE" class="pager">
                       <span class="pager-info">共 {{ visibleFindings.length }} 条 · 第 {{ findingPage + 1 }} / {{ findingPageCount }} 页</span>
@@ -803,7 +1048,7 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
                     <div v-if="currentFinding && findingView === 'detail'" class="finding-detail">
                       <div class="detail-head"><button type="button" class="button" @click="findingView = 'list'"><ArrowLeft :size="14" /> 返回列表</button></div>
                       <img v-if="currentFinding.image_url" :src="currentFinding.image_url" alt="缺陷检测截图" class="w-full rounded-md bg-slate-100 object-contain" />
-                      <p class="mt-1 text-xs text-slate-600">{{ kindLabels[currentFinding.kind] || '缺陷' }} · 视频 {{ localTime(currentFinding.evidence_time) }} · {{ labels[currentFinding.state] }}<template v-if="currentFinding.zone"> · {{ currentFinding.zone }}</template></p>
+                      <p class="mt-1 text-xs text-slate-600">{{ wallKindLabel(currentFinding.kind) }} · 视频 {{ localTime(currentFinding.evidence_time) }} · {{ labels[currentFinding.state] }}<template v-if="currentFinding.zone"> · {{ currentFinding.zone }}</template></p>
                       <template v-if="manager">
                         <label class="mt-2 block text-xs">缺陷类型<select v-model="kind" class="field"><option value="Crack">裂缝</option><option value="Seepage">渗水</option><option value="TileSpalling">面砖脱落</option></select></label>
                         <label class="mt-2 block text-xs">楼层<input v-model.trim="floor" class="field" maxlength="60" placeholder="例如 3 层窗下" /></label>
@@ -921,6 +1166,17 @@ async function ask(text = prompt.value, useProvider = true): Promise<void> {
 .records-entry:hover { border-color: #94a3b8; background: #f8fafc; }
 .records-entry__count { margin-left: auto; font-weight: 700; }
 .records-entry__arrow { color: #0f766e; font-size: .75rem; }
+.records-entry--preview { display: block; text-align: left; padding: .55rem .65rem .5rem; }
+.records-entry__head { display: flex; align-items: center; gap: .4rem; }
+.records-entry__recent { display: grid; gap: .18rem; margin-top: .42rem; padding-top: .38rem; border-top: 1px dashed var(--wall-line); max-height: 3.9rem; overflow: hidden; }
+.records-entry__row { display: flex; align-items: center; gap: .35rem; min-width: 0; font-size: .75rem; line-height: 1.2; color: #475569; }
+.records-entry__dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 999px; }
+.records-entry__kind { flex: 0 0 auto; font-weight: 600; color: #0f172a; }
+.records-entry__time { flex: 1; min-width: 0; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.records-entry__state { flex: 0 0 auto; color: #64748b; font-size: .7rem; }
+.records-entry__state[data-state='confirmed'] { color: #0f766e; }
+.records-entry__state[data-state='dismissed'] { color: #94a3b8; }
+.records-entry__empty { display: block; margin-top: .3rem; font-size: .75rem; color: #94a3b8; }
 .record-modal { width: min(940px, 100%); height: min(80vh, 80dvh); display: flex; flex-direction: column; overflow: hidden; }
 .record-modal__head { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding-bottom: .55rem; border-bottom: 1px solid var(--wall-line); }
 .record-modal__head .review-actions { margin-left: auto; display: flex; gap: .35rem; }

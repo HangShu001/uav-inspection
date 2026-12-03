@@ -7,7 +7,7 @@ import math
 import shutil
 from tempfile import NamedTemporaryFile
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 import cv2
 import numpy as np
@@ -18,6 +18,22 @@ from wallapp.workflow import ROOT, database, new_id
 log = logging.getLogger(__name__)
 wake = Event()
 MODEL_DIR = ROOT / 'models'
+
+# 前端拖动视频时提交的跳转请求：worker 在下一个状态检查点取走并 seek 解码位置。
+# 放在内存里即可——服务重启时 run 会被重置为 queued，不存在跨进程共享需求。
+_seek_lock = Lock()
+_seek_requests: dict[str, float] = {}
+
+
+def request_seek(run_id: str, seconds: float) -> None:
+    with _seek_lock:
+        _seek_requests[run_id] = max(0.0, float(seconds))
+    wake.set()
+
+
+def take_seek(run_id: str) -> float | None:
+    with _seek_lock:
+        return _seek_requests.pop(run_id, None)
 
 # 三类缺陷（与老版外墙报告口径一致）；未知类别默认归为面砖脱落。
 KIND_ALIASES = {
@@ -129,6 +145,101 @@ def overlap(box, other):
     return intersection / union if union else 0
 
 
+# 同一处缺陷的跨帧跟踪。
+# 巡检是无人机边飞边拍，同一处缺陷在画面里的坐标会随飞行持续漂移：
+# 实测 21 秒的 q1 里，檐口同一处脱落被记成了 7 条（框心漂 200~400 px，IoU 掉到 0.1 以下）。
+# 因此不能只靠画面坐标 —— 先用 ORB 单应估计帧间运动，把历史目标投影到当前帧再比对。
+TRACK_GAP = 20.0         # 秒：有运动补偿后位置可靠，允许目标长时间离开视野再回来仍算同一处
+PROJECT_GAP = 4.0        # 秒：间隔超过此值就不再信任单应投影（画面多半已换景），只比原位置
+MATCH_IOU = 0.18         # 框重叠下限（原 0.35 太严，镜头一动就判成新目标）
+MATCH_CENTER = 0.85      # 中心距 / 框尺寸 上限
+MAP_WIDTH = 960          # 运动估计缩略图宽度（4K 原图做 ORB 太慢且无必要）
+REF_RESET_FRAMES = 40    # 每 40 个采样帧把参考系搬到当前帧，清掉累计漂移
+MIN_MATCHES = 15         # 单应估计的最少匹配对数
+MIN_INLIERS = 12         # 单应估计的最少内点
+
+
+def project(matrix, box):
+    """把归一化 bbox 用单应矩阵投影到另一帧坐标系，返回其外接矩形。"""
+    x1, y1, x2, y2 = box
+    corners = np.float32([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]).reshape(-1, 1, 2)
+    moved = cv2.perspectiveTransform(corners, matrix).reshape(-1, 2)
+    return [float(moved[:, 0].min()), float(moved[:, 1].min()),
+            float(moved[:, 0].max()), float(moved[:, 1].max())]
+
+
+class FrameMapper:
+    """估计「当前帧 -> 参考帧」的累计单应，用于把历史目标投影到当前帧。
+
+    坐标一律用归一化值（除以帧宽高），与分辨率、缩略比例无关。
+    """
+
+    def __init__(self):
+        self.orb = cv2.ORB_create(nfeatures=1200)
+        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+        self.previous = None          # (归一化关键点, 描述子)
+        self.to_ref = np.eye(3)       # 当前帧 -> 参考帧
+        self.age = 0
+
+    def _features(self, frame):
+        height, width = frame.shape[:2]
+        scale = MAP_WIDTH / float(width)
+        small = cv2.resize(frame, (MAP_WIDTH, max(1, int(round(height * scale)))),
+                           interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        keypoints, descriptors = self.orb.detectAndCompute(gray, None)
+        if not keypoints or descriptors is None:
+            return None, None
+        points = np.float32([item.pt for item in keypoints])
+        points[:, 0] /= small.shape[1]
+        points[:, 1] /= small.shape[0]
+        return points, descriptors
+
+    def update(self, frame):
+        """估计当前帧相对上一帧的运动并累积。返回是否成功估计。"""
+        points, descriptors = self._features(frame)
+        step = None
+        if points is not None and self.previous is not None:
+            previous_points, previous_descriptors = self.previous
+            try:
+                pairs = self.matcher.knnMatch(descriptors, previous_descriptors, k=2)
+            except cv2.error:
+                pairs = []
+            good = [pair[0] for pair in pairs
+                    if len(pair) >= 2 and pair[0].distance < 0.78 * pair[1].distance]
+            if len(good) >= MIN_MATCHES:
+                source = np.float32([points[item.queryIdx] for item in good])
+                target = np.float32([previous_points[item.trainIdx] for item in good])
+                matrix, mask = cv2.findHomography(source, target, cv2.RANSAC, 0.004)
+                if matrix is not None and mask is not None and int(mask.sum()) >= MIN_INLIERS:
+                    step = matrix
+        if step is not None:
+            self.to_ref = self.to_ref @ step
+        if points is not None:
+            self.previous = (points, descriptors)
+        self.age += 1
+        return step is not None
+
+    def rebase(self, tracks):
+        """把参考系搬到当前帧：历史目标的参照矩阵同步换算，累计漂移清零。"""
+        inverse = np.linalg.inv(self.to_ref)
+        for track in tracks:
+            if track.matrix is not None:
+                track.matrix = inverse @ track.matrix
+        self.to_ref = np.eye(3)
+        self.age = 0
+
+
+def same_spot(box, other):
+    """同一处缺陷判据（归一化坐标）：框重叠，或中心足够接近（相对框尺寸，避免大框误配）。"""
+    if overlap(box, other) >= MATCH_IOU:
+        return True
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    ox, oy = (other[0] + other[2]) / 2, (other[1] + other[3]) / 2
+    size = max(0.01, box[2] - box[0], box[3] - box[1], other[2] - other[0], other[3] - other[1])
+    return math.hypot(cx - ox, cy - oy) <= size * MATCH_CENTER
+
+
 @dataclass
 class Track:
     id: str
@@ -136,39 +247,75 @@ class Track:
     first: float
     last: float
     score: float
+    matrix: object = None     # 该目标上次被见到那一帧的「帧 -> 参考系」变换
 
 
-def add_frame(run, time, detections, frame, tracks):
+def add_frame(run, time, detections, frame, tracks, mapper=None):
+    height, width = frame.shape[:2]
     available = {track.id for track in tracks}
     evidence_dir = ROOT / 'evidence' / run['task_id']
     evidence_dir.mkdir(parents=True, exist_ok=True)
     updates = []
+    to_ref = mapper.to_ref if mapper is not None else np.eye(3)
+    inverse_ref = np.linalg.inv(to_ref)
     for detection in sorted(detections, key=lambda item: item['conf'], reverse=True):
         kind = finding_kind(detection.get('name'))
-        box = detection['bbox']
+        raw = detection['bbox']
+        # 内部一律用归一化坐标：投影、比对都与分辨率和缩略比例无关
+        box = [raw[0] / width, raw[1] / height, raw[2] / width, raw[3] / height]
         score = detection['conf']
-        candidates = [track for track in tracks if track.id in available and 0 <= time - track.last <= 1.5]
-        match = max(candidates, key=lambda track: overlap(track.bbox, box), default=None)
-        if match is not None and overlap(match.bbox, box) >= 0.35:
+        candidates = [track for track in tracks
+                      if track.id in available and 0 <= time - track.last <= TRACK_GAP]
+        match = None
+        best = -1e9
+        for track in candidates:
+            gap = time - track.last
+            guess = None
+            if gap <= PROJECT_GAP and track.matrix is not None:
+                # 该目标上次的位置按帧间运动投影到当前帧后再比对。
+                # 单应估计在低纹理墙面（大片红砖、纯色水泥）会失准，投影反而比原位置更远，
+                # 因此投影不中时退回未投影的位置再判一次 —— 补偿只加分，不因估错而丢分。
+                moved = project(inverse_ref @ track.matrix, track.bbox)
+                if same_spot(moved, box):
+                    guess = moved
+            if guess is None:
+                # 久未见到（画面可能已换景）或投影未命中：只认原位置，避免把旧目标硬并到新检出上
+                if not same_spot(track.bbox, box):
+                    continue
+                guess = track.bbox
+            iou = overlap(guess, box)
+            cx, cy = (guess[0] + guess[2]) / 2, (guess[1] + guess[3]) / 2
+            ox, oy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+            size = max(0.01, guess[2] - guess[0], guess[3] - guess[1],
+                       box[2] - box[0], box[3] - box[1])
+            rank = iou * 3 - math.hypot(cx - ox, cy - oy) / size
+            if rank > best:
+                best = rank
+                match = track
+        if match is not None:
             available.remove(match.id)
         else:
-            match = Track(new_id(), box, time, time, -1)
+            match = Track(new_id(), box, time, time, -1, to_ref.copy())
             tracks.append(match)
+            # 同帧内后面若还有近乎重合的框，优先并到这条新轨迹，避免一处缺陷同一时刻落两条记录。
+            available.add(match.id)
         match.bbox = box
+        match.matrix = to_ref.copy()
         match.last = time
+        pixel_box = [box[0] * width, box[1] * height, box[2] * width, box[3] * height]
         evidence = None
         if score > match.score:
             evidence = f'{match.id}-{int(time * 1000)}.jpg'
             evidence_frame = frame.copy()
-            x1, y1, x2, y2 = map(int, box)
+            x1, y1, x2, y2 = map(int, pixel_box)
             cv2.rectangle(evidence_frame, (x1, y1), (x2, y2), (0, 185, 255), 3)
             encoded, jpeg = cv2.imencode('.jpg', evidence_frame)
             if not encoded:
                 raise OSError('无法保存检测证据')
             (evidence_dir / evidence).write_bytes(jpeg.tobytes())
             match.score = score
-        updates.append((match, box, evidence))
-    tracks[:] = [track for track in tracks if time - track.last <= 1.5]
+        updates.append((match, pixel_box, evidence))
+    tracks[:] = [track for track in tracks if time - track.last <= TRACK_GAP]
     if not updates:
         return
     with database(write=True) as conn:
@@ -201,6 +348,7 @@ def run_video(run, task, stop):
     capture = cv2.VideoCapture(str(ROOT / 'media' / task['id'] / task['video']))
     count = 0
     tracks = []
+    mapper = FrameMapper()
     covered_windows = set()
     position = 0.0
     previous_pts = -1.0
@@ -211,12 +359,36 @@ def run_video(run, task, stop):
             raise ValueError('无法读取视频')
         period = 1 / run['sample_fps'] if run['sample_fps'] else 0
         frame_index = 0
+
+        def apply_seek(seconds: float) -> None:
+            nonlocal frame_index, position, previous_pts, next_sample, covered_windows, tracks, mapper
+            target = max(0.0, float(seconds))
+            capture.set(cv2.CAP_PROP_POS_FRAMES, int(target * fps))
+            frame_index = int(target * fps)
+            position = target
+            previous_pts = -1.0
+            next_sample = (int(position / period + 0.00001) + 1) * period if period else 0
+            # 跳转跨场景，旧跟踪和运动补偿参考系都失效；已落库记录保留。
+            covered_windows = {int(position / period + 0.00001)} if period else {round(position * fps)}
+            tracks = []
+            mapper = FrameMapper()
+            with database(write=True) as conn:
+                conn.execute('UPDATE runs SET position=?,coverage=? WHERE id=?', (target, target, run['id']))
+
         while not stop.is_set():
+            seek_to = take_seek(run['id'])
+            if seek_to is not None:
+                apply_seek(seek_to)
             if frame_index % max(1, int(fps)) == 0:
                 with database() as conn:
                     state = conn.execute('SELECT state FROM runs WHERE id=?', (run['id'],)).fetchone()['state']
                 if state == 'cancelled':
                     return
+                if state == 'paused':
+                    # 保持当前位置不读、不推理；resume 接口会置 wake。
+                    wake.wait(0.2)
+                    wake.clear()
+                    continue
             valid, frame = capture.read()
             if not valid:
                 break
@@ -231,7 +403,9 @@ def run_video(run, task, stop):
                 continue
             next_sample = (int(position / period + 0.00001) + 1) * period if period else 0
             detections = detect(frame, run['confidence'], run['iou'])
-            add_frame(run, position, detections, frame, tracks)
+            if mapper.update(frame) and mapper.age >= REF_RESET_FRAMES:
+                mapper.rebase(tracks)
+            add_frame(run, position, detections, frame, tracks, mapper)
             covered_windows.add(round(position * fps) if not period else int(position / period + 0.00001))
             count += 1
             if count == 1 or count % 10 == 0:
@@ -279,9 +453,9 @@ def work(stop):
 def start_worker():
     with database(write=True) as conn:
         conn.execute("""UPDATE findings SET state='superseded' WHERE state='pending'
-                         AND run_id IN (SELECT id FROM runs WHERE state='running')""")
+                         AND run_id IN (SELECT id FROM runs WHERE state IN ('running','paused'))""")
         conn.execute("""UPDATE runs SET state='queued',frame_count=0,position=0,coverage=0
-                         WHERE state='running'""")
+                         WHERE state IN ('running','paused')""")
     stop = Event()
     worker = Thread(target=work, args=(stop,), daemon=True, name='wall-video-analysis')
     worker.start()

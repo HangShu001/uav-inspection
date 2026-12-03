@@ -33,7 +33,7 @@ const evidenceId = ref('')
 const initialTime = ref<number | null>(null)
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
 const runLabels: Record<Run['state'], string> = {
-  queued: '等待分析', running: '正在分析', completed: '分析完成', failed: '分析未完成', cancelled: '分析已停止',
+  queued: '等待分析', running: '正在分析', paused: '已暂停', completed: '分析完成', failed: '分析未完成', cancelled: '分析已停止',
 }
 const orderLabels: Record<Order['state'], string> = {
   draft: '草稿', assigned: '待接单', in_progress: '维修中', review: '待验收', completed: '已完成', cancelled: '已取消',
