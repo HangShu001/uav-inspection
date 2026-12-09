@@ -31,8 +31,14 @@
 - [ ] 新增前端页面已加入 `spa_routes` 白名单（`app/uav-inspection-backend/heatmapapp/main.py`），否则刷新该路径会 404
 - [ ] 改了环境变量 / 部署参数，已在下方写明是否需要同步改 `UAV_DATA_DIR`、`UAV_URL_PREFIX`、`UAV_IMAGE`
 
-> 测试说明：`deployment_paths.DATA_ROOT` 在模块导入时就固定了，整包 `pytest tests` 会大面积失败（约 51 失败 / 24 通过），这是既有隔离缺陷、不是你的改动造成的。请按文件单跑，例：
-> `python -m pytest app/uav-inspection-backend/tests/test_wall_workflow.py -q`
+> 测试说明（两条都是既有问题，不是你的改动造成的）：
+> 1. `deployment_paths.DATA_ROOT` 在模块导入时就固定了，整包 `pytest tests` 会大面积失败（约 51 失败 / 24 通过），请按文件单跑。
+> 2. 必须在后端目录下跑，在仓库根目录跑会 `ModuleNotFoundError: No module named 'heatmapapp'`。
+>
+> ```bash
+> cd app/uav-inspection-backend
+> python -m pytest tests/test_wall_workflow.py -q
+> ```
 
 ## 怎么验证
 
