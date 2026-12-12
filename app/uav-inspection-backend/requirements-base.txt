@@ -4,7 +4,7 @@
 fastapi==0.141.1
 uvicorn==0.55.0
 motor==3.7.1
-pydantic==2.13.5
+pydantic==2.14.4
 pydantic-settings==2.15.0
 python-multipart==0.0.32
 websockets==16.1.1
