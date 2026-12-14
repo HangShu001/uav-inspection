@@ -19,3 +19,8 @@ app/delivery/
 
 # Local account/session database
 app/uav-inspection-backend/auth/
+
+# 第二大脑笔记与证据快照（含 5.5 MB 拼版 PNG，只在本机存档，不进仓）
+证据复盘_20261205/
+_fork_backup_*/
+
