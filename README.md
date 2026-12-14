@@ -80,10 +80,12 @@ uav-inspection/
 │   └── uav-inspection-ui/          # Vue 3 + Vite + Tailwind + Pinia + ECharts
 │       └── src/utils/webroot.ts    # VITE_BASE 前端路径工具（子路径支持）
 └── deploy/                         # 服务器部署（Docker Compose 单容器）
+    ├── README.md                   # 部署交接（职责边界 / 验收清单 / 权重上传 / FAQ）
     ├── compose.yml                 # 端口/前缀/数据卷均可环境变量覆盖
     ├── docker/Dockerfile           # 多阶段：node 构建 → python 运行时
     ├── nginx/uav-locations.conf    # 子路径反代片段（含 WS upgrade / 大文件上传）
     ├── scripts/build_and_push.sh   # 镜像构建推送（registry 地址可覆盖）
+    ├── deploy.sh                   # up / update / down / status / logs
     └── .env.example
 ```
 
@@ -114,6 +116,10 @@ npm run dev                                            # http://localhost:5173
 > Windows 下另有官方 `setup.bat` / `start-all-local.bat` 一键脚本（在 `app/` 下）。
 
 ### 方式二：服务器（Docker Compose，适合长期演示）
+
+> **代码合并 ≠ 线上更新。** 本仓库没有 CI/CD（无 `.github/workflows`），PR 合并只改动 `main` 上的文本，不会触发构建、不会更新服务器。前端 `dist` 在镜像构建阶段生成，**不重建镜像则线上永远是旧前端**。每次 `main` 有变更后，必须重跑下面的「自行构建并推送」→ `pull` → `up -d` 全流程。
+>
+> 完整交接说明（职责边界、验收清单、权重上传、常见问题）见 **[deploy/README.md](deploy/README.md)**。
 
 ```bash
 # 以下命令均在仓库根目录执行；已有可用镜像时：
@@ -155,6 +161,8 @@ location ^~ /uav/ {
 
 安全设计：21 分类**白名单**（未知分类 422）、子目录逐段校验拒路径穿越、文件名 basename + 控制字符清洗、`overwrite=true` 才允许覆盖已有文件。
 专用业务模型分类限定文件名和空子目录，避免模型上传后落入检测器不读取的位置。
+
+> **已知状态：除车牌检测的三项（`plateapp/plate-det-best.pt`、`recognizer/model.onnx`、`recognizer/charset.txt`）外，本仓库不包含任何业务模型权重**（`02-data/` 整体在 `.gitignore` 内）。因此全新部署后 `/api/deployment/status` 的 `models` 中 heatmap / rose / telecom / power / wall / roof / pruning 全为 `false`、屋顶页面显示「请添加屋顶巡检模型」，属**预期行为而非部署故障**。这些权重需按下述方式单独灌入。详见 [deploy/README.md](deploy/README.md) 第 7 节。
 
 ### 其他模块打开后无法检测或任务为空
 
