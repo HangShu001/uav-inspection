@@ -16,6 +16,7 @@ type Track = {
   name: string
   label: string
   conf: number
+  trackId: string
   x: number; y: number; w: number; h: number      // 当前显示位置
   tx: number; ty: number; tw: number; th: number  // 目标位置（最近一次检测）
   seenAt: number
@@ -73,12 +74,14 @@ function ingest(frame: FrameDetectionResult | null) {
     if (best) {
       used.add(best.id)
       best.label = det.label
+      best.trackId = det.trackId || best.trackId
       best.conf = det.conf ?? best.conf
       best.tx = target.x; best.ty = target.y; best.tw = target.w; best.th = target.h
       best.seenAt = stamp
     } else {
       tracks.value.push({
         id: nextId++, name: det.name, label: det.label, conf: det.conf ?? 0,
+        trackId: det.trackId || 'T?',
         x: target.x, y: target.y, w: target.w, h: target.h,
         tx: target.x, ty: target.y, tw: target.w, th: target.h,
         seenAt: stamp,
@@ -129,7 +132,7 @@ const boxes = computed(() => {
     const age = (now.value || performance.now()) - track.seenAt
     const opacity = age <= EXPIRE_MS - FADE_MS ? 1 : Math.max(0, 1 - (age - (EXPIRE_MS - FADE_MS)) / FADE_MS)
     if (opacity <= 0) return []
-    const text = track.conf > 0 ? `${track.label} ${Math.round(track.conf * 100)}%` : track.label
+    const text = `${track.trackId} ${track.label}${track.conf > 0 ? ' ' + Math.round(track.conf * 100) + '%' : ''}`
     const labelHeight = size * 1.45
     const labelWidth = Math.min(boxSize.value.width, (text.length + 0.65) * size)
     return [{
