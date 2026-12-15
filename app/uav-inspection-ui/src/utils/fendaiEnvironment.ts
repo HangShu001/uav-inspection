@@ -2,6 +2,8 @@ import * as THREE from 'three'
 import { terrainHeight } from './fendaiMotion'
 import { createFendaiNearDetail } from './fendaiNearDetail'
 import type { GardenProfile } from './fendaiMotion'
+import { createPetalParticles, createSplatDynamicFX, getLightingPalette } from './fendaiDynamicFX'
+import type { DynamicFXState } from './fendaiDynamicFX'
 
 const noise = /* glsl */ `
   float hash(vec2 p) {
@@ -42,6 +44,12 @@ export function createFendaiEnvironment(profile: GardenProfile) {
       time: { value: 0 },
       inverseProjection: { value: new THREE.Matrix4() },
       cameraWorld: { value: new THREE.Matrix4() },
+      hazeColor: { value: new THREE.Color(0.71, 0.83, 0.89) },
+      blueColor: { value: new THREE.Color(0.20, 0.49, 0.74) },
+      sunDir: { value: new THREE.Vector3(-0.54, 0.30, 0.79).normalize() },
+      sunTint: { value: new THREE.Color(1.0, 0.98, 0.88) },
+      cloudDark: { value: new THREE.Color(0.64, 0.72, 0.80) },
+      cloudLight: { value: new THREE.Color(1.0, 0.98, 0.91) },
     },
     vertexShader: /* glsl */ `
       uniform mat4 inverseProjection;
@@ -55,25 +63,29 @@ export function createFendaiEnvironment(profile: GardenProfile) {
     `,
     fragmentShader: /* glsl */ `
       uniform float time;
+      uniform vec3 hazeColor;
+      uniform vec3 blueColor;
+      uniform vec3 sunDir;
+      uniform vec3 sunTint;
+      uniform vec3 cloudDark;
+      uniform vec3 cloudLight;
       varying vec3 direction;
       ${noise}
       void main() {
         vec3 view = normalize(direction);
-        vec3 sunlight = normalize(vec3(-0.54, 0.30, 0.79));
+        vec3 sunlight = normalize(sunDir);
         float altitude = max(0.0, view.y);
         float sunAngle = max(0.0, dot(view, sunlight));
-        vec3 haze = vec3(0.71, 0.83, 0.89);
-        vec3 blue = vec3(0.20, 0.49, 0.74);
-        vec3 sky = mix(haze, blue, pow(altitude, 0.56));
-        sky += vec3(0.22, 0.17, 0.09) * pow(sunAngle, 24.0);
-        sky += vec3(0.44, 0.34, 0.17) * pow(sunAngle, 220.0);
-        float sun = smoothstep(0.99978, 0.99991, sunAngle);
-        sky = mix(sky, vec3(1.0, 0.98, 0.88), sun);
+        vec3 sky = mix(hazeColor, blueColor, pow(altitude, 0.56));
+        sky += sunTint * vec3(0.24, 0.17, 0.10) * pow(sunAngle, 18.0);
+        sky += sunTint * vec3(0.45, 0.35, 0.18) * pow(sunAngle, 180.0);
+        float sun = smoothstep(0.99972, 0.99990, sunAngle);
+        sky = mix(sky, sunTint, sun);
         vec2 cloudPoint = view.xz / (altitude + 0.25) * 2.65 + vec2(time * 0.011, -time * 0.004);
         float cover = fbm(cloudPoint);
         float light = clamp((cover - fbm(cloudPoint - sunlight.xz * 0.16)) * 4.4 + 0.59, 0.0, 1.0);
         float clouds = smoothstep(0.46, 0.65, cover) * smoothstep(0.045, 0.20, altitude);
-        vec3 cloud = mix(vec3(0.64, 0.72, 0.80), vec3(1.0, 0.98, 0.91), light);
+        vec3 cloud = mix(cloudDark, cloudLight, light);
         gl_FragColor = vec4(mix(sky, cloud, clouds * (1.0 - sun * 0.5)), 1.0);
       }
     `,
@@ -124,71 +136,89 @@ export function createFendaiEnvironment(profile: GardenProfile) {
 
   // The overlay is registered to the red path and sits under the original splats.
   // It supplies a continuous surface where the aerial reconstruction thins at eye level.
-  const curve = new THREE.CatmullRomCurve3(profile.path.map(([x, z]) => new THREE.Vector3(x, 0, z)))
-  const divisions = 128
-  const vertices: number[] = []
-  const uv: number[] = []
-  const faces: number[] = []
-  for (let i = 0; i <= divisions; i++) {
-    const t = i / divisions
-    const point = curve.getPointAt(t)
-    const tangent = curve.getTangentAt(t)
-    for (const side of [-1, 1]) {
-      const x = point.x + side * 1.78 * tangent.z
-      const z = point.z - side * 1.78 * tangent.x
-      vertices.push(x, terrainHeight(profile, x, z) - 0.36, z)
-      uv.push((side + 1) / 2, t)
+  let pathGeometry: THREE.BufferGeometry | null = null
+  let pathMaterial: THREE.ShaderMaterial | null = null
+  if (profile.path.length >= 2) {
+    const curve = new THREE.CatmullRomCurve3(profile.path.map(([x, z]) => new THREE.Vector3(x, 0, z)))
+    const divisions = 128
+    const vertices: number[] = []
+    const uv: number[] = []
+    const faces: number[] = []
+    for (let i = 0; i <= divisions; i++) {
+      const t = i / divisions
+      const point = curve.getPointAt(t)
+      const tangent = curve.getTangentAt(t)
+      for (const side of [-1, 1]) {
+        const x = point.x + side * 1.78 * tangent.z
+        const z = point.z - side * 1.78 * tangent.x
+        vertices.push(x, terrainHeight(profile, x, z) - 0.36, z)
+        uv.push((side + 1) / 2, t)
+      }
+      if (i < divisions) {
+        const j = i * 2
+        faces.push(j, j + 1, j + 2, j + 1, j + 3, j + 2)
+      }
     }
-    if (i < divisions) {
-      const j = i * 2
-      faces.push(j, j + 1, j + 2, j + 1, j + 3, j + 2)
-    }
+    pathGeometry = new THREE.BufferGeometry()
+    pathGeometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3))
+    pathGeometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+    pathGeometry.setIndex(faces)
+    pathMaterial = new THREE.ShaderMaterial({
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      transparent: true,
+      vertexShader: /* glsl */ `
+        varying vec2 pathUV;
+        varying vec3 pathPoint;
+        void main() {
+          pathUV = uv;
+          pathPoint = position;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 pathUV;
+        varying vec3 pathPoint;
+        ${noise}
+        void main() {
+          float side = abs(pathUV.x - 0.5) * 2.0;
+          float detail = noise(pathPoint.xz * 20.0) - 0.5;
+          vec3 pavement = vec3(0.79, 0.37, 0.29) + detail * 0.07;
+          vec3 curb = vec3(0.77, 0.76, 0.70) + detail * 0.05;
+          float edge = smoothstep(0.84, 0.91, side);
+          float ends = smoothstep(0.0, 0.035, pathUV.y) * smoothstep(0.0, 0.035, 1.0 - pathUV.y);
+          gl_FragColor = vec4(mix(pavement, curb, edge), ends * (1.0 - smoothstep(0.96, 1.0, side)));
+        }
+      `,
+    })
+    scene.add(new THREE.Mesh(pathGeometry, pathMaterial))
   }
-  const pathGeometry = new THREE.BufferGeometry()
-  pathGeometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3))
-  pathGeometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
-  pathGeometry.setIndex(faces)
-  const pathMaterial = new THREE.ShaderMaterial({
-    side: THREE.DoubleSide,
-    depthWrite: false,
-    transparent: true,
-    vertexShader: /* glsl */ `
-      varying vec2 pathUV;
-      varying vec3 pathPoint;
-      void main() {
-        pathUV = uv;
-        pathPoint = position;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      varying vec2 pathUV;
-      varying vec3 pathPoint;
-      ${noise}
-      void main() {
-        float side = abs(pathUV.x - 0.5) * 2.0;
-        float detail = noise(pathPoint.xz * 20.0) - 0.5;
-        vec3 pavement = vec3(0.79, 0.37, 0.29) + detail * 0.07;
-        vec3 curb = vec3(0.77, 0.76, 0.70) + detail * 0.05;
-        float edge = smoothstep(0.84, 0.91, side);
-        float ends = smoothstep(0.0, 0.035, pathUV.y) * smoothstep(0.0, 0.035, 1.0 - pathUV.y);
-        gl_FragColor = vec4(mix(pavement, curb, edge), ends * (1.0 - smoothstep(0.96, 1.0, side)));
-      }
-    `,
-  })
-  scene.add(new THREE.Mesh(pathGeometry, pathMaterial))
   const nearDetail = profile.pathDetail && createFendaiNearDetail(profile.pathDetail, noise)
+  const splatFX = createSplatDynamicFX()
+  const petals = createPetalParticles(scene)
 
   return {
     scene,
     installSplatDetail(material: THREE.ShaderMaterial) {
       nearDetail?.install(material)
+      splatFX.install(material)
     },
-    update(camera: THREE.PerspectiveCamera, seconds: number, groundClearance: number) {
+    update(camera: THREE.PerspectiveCamera, seconds: number, groundClearance: number, fxState?: DynamicFXState) {
       camera.updateMatrixWorld()
       skyMaterial.uniforms.inverseProjection!.value.copy(camera.projectionMatrixInverse)
       skyMaterial.uniforms.cameraWorld!.value.copy(camera.matrixWorld)
       skyMaterial.uniforms.time!.value = seconds
+      if (fxState) {
+        const pal = getLightingPalette(fxState.lighting)
+        skyMaterial.uniforms.hazeColor!.value.lerp(pal.haze, 0.08)
+        skyMaterial.uniforms.blueColor!.value.lerp(pal.blue, 0.08)
+        skyMaterial.uniforms.sunDir!.value.lerp(pal.sunDir, 0.08).normalize()
+        skyMaterial.uniforms.sunTint!.value.lerp(pal.sunTint, 0.08)
+        skyMaterial.uniforms.cloudDark!.value.lerp(pal.cloudDark, 0.08)
+        skyMaterial.uniforms.cloudLight!.value.lerp(pal.cloudLight, 0.08)
+        splatFX.update(seconds, fxState)
+        petals.update(seconds, fxState)
+      }
       nearDetail?.update(camera, groundClearance)
     },
     renderNearDetail(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera) {
@@ -199,9 +229,10 @@ export function createFendaiEnvironment(profile: GardenProfile) {
       skyMaterial.dispose()
       groundGeometry.dispose()
       groundMaterial.dispose()
-      pathGeometry.dispose()
-      pathMaterial.dispose()
+      pathGeometry?.dispose()
+      pathMaterial?.dispose()
       nearDetail?.dispose()
+      petals.dispose()
     },
   }
 }

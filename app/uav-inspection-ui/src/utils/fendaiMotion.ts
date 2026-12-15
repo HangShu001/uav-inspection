@@ -22,6 +22,7 @@ export interface GardenProfile {
   modelPosition: [number, number, number]
   modelRotation: [number, number, number, number]
   modelScale: number
+  modelScaleZ?: number
 }
 
 export type TravelMode = 'walk' | 'fly'

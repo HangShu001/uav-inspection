@@ -5,7 +5,9 @@ import * as THREE from 'three'
 import { LogLevel, RenderMode, SceneFormat, SceneRevealMode, Viewer } from '@mkkellogg/gaussian-splats-3d'
 import { webPath } from '../utils/webroot'
 import { createFendaiEnvironment } from '../utils/fendaiEnvironment'
-import { FendaiMotion } from '../utils/fendaiMotion'
+import { FendaiMotion, terrainHeight } from '../utils/fendaiMotion'
+import { evaluateTourCamera } from '../utils/fendaiDynamicFX'
+import type { DynamicFXState, LightingPreset, TourPreset, WindPattern } from '../utils/fendaiDynamicFX'
 import type { GardenProfile, TravelMode } from '../utils/fendaiMotion'
 import {
   ArrowDown,
@@ -22,6 +24,13 @@ import {
 
 type MovementKey = 'KeyW' | 'KeyA' | 'KeyS' | 'KeyD' | 'Space' | 'ControlLeft' | 'KeyC' | 'ShiftLeft'
 
+interface CustomTransform {
+  model_position: [number, number, number]
+  model_rotation: [number, number, number, number]
+  model_scale: [number, number, number]
+  spawn: { x: number; y: number; z: number; yaw: number; pitch: number }
+}
+
 interface FendaiScene {
   id: string
   title: string
@@ -30,6 +39,7 @@ interface FendaiScene {
   point_count: number
   training_iterations: number
   garden?: GardenProfile
+  custom_transform?: CustomTransform
 }
 
 const router = useRouter()
@@ -50,6 +60,43 @@ const isPointerLocked = ref(false)
 const isFullscreen = ref(false)
 const fps = ref<number | null>(null)
 const travelMode = ref<TravelMode>('walk')
+const showFxPanel = ref(true)
+const fxState = ref<DynamicFXState>({
+  windPattern: 'wave',
+  windStrength: 0.85,
+  windAngle: 30,
+  season: 0.5,
+  lighting: 'noon',
+  particles: true,
+  tour: 'off',
+})
+const windAngleLabel = computed(() => {
+  const a = ((fxState.value.windAngle % 360) + 360) % 360
+  const dirs = ['东', '东南', '南', '西南', '西', '西北', '北', '东北']
+  return `${dirs[Math.round(a / 45) % 8]} ${Math.round(a)}°`
+})
+function setWindPattern(p: WindPattern) {
+  fxState.value.windPattern = p
+}
+const seasonLabel = computed(() => {
+  const s = fxState.value.season
+  if (s < 0.25) return '初夏青绿抽穗'
+  if (s < 0.42) return '夏末初绽微粉'
+  if (s <= 0.58) return '9月盛花粉紫（实景）'
+  if (s < 0.78) return '晚秋暖棕过渡'
+  return '深秋金黄枯草'
+})
+let tourStartTime = 0
+function setTour(preset: TourPreset) {
+  fxState.value.tour = fxState.value.tour === preset ? 'off' : preset
+  if (fxState.value.tour !== 'off') {
+    tourStartTime = performance.now() / 1000
+    if (scene.value?.garden) travelMode.value = 'fly'
+  }
+}
+function setLighting(preset: LightingPreset) {
+  fxState.value.lighting = preset
+}
 const isFlying = computed(() => !scene.value?.garden || travelMode.value === 'fly')
 const movementKeys = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ControlLeft', 'KeyC', 'ShiftLeft'])
 
@@ -88,13 +135,16 @@ function setCameraAngles() {
 
 function resetView() {
   const profile = scene.value?.garden
-  yaw = profile?.spawn[2] ?? initialYaw
-  pitch = profile?.spawn[3] ?? initialPitch
+  const customSpawn = scene.value?.custom_transform?.spawn
+  yaw = profile?.spawn[2] ?? customSpawn?.yaw ?? initialYaw
+  pitch = profile?.spawn[3] ?? customSpawn?.pitch ?? initialPitch
   keys.clear()
   travelMode.value = 'walk'
   if (motion) {
     motion.reset()
     camera?.position.set(motion.x, motion.eye, motion.z)
+  } else if (customSpawn) {
+    camera?.position.set(customSpawn.x, customSpawn.y, customSpawn.z)
   } else {
     camera?.position.set(playerSpawn.x, playerSpawn.y + eyeHeight, playerSpawn.z)
   }
@@ -146,8 +196,29 @@ function renderFrame(time: number) {
 
   const deltaSeconds = lastFrameTime ? Math.min((time - lastFrameTime) / 1000, 0.05) : 0
   lastFrameTime = time
-  movePlayer(deltaSeconds)
-  if (camera && motion) environment?.update(camera, time / 1000, motion.groundClearance)
+  const nowSec = time / 1000
+  if (fxState.value.tour !== 'off' && keys.size > 0) {
+    fxState.value.tour = 'off'
+  }
+  if (fxState.value.tour !== 'off' && camera) {
+    const prof = scene.value?.garden
+    const groundAt = (gx: number, gz: number) => prof ? terrainHeight(prof, gx, gz) : 0
+    const pose = evaluateTourCamera(fxState.value.tour, nowSec - tourStartTime, groundAt)
+    if (pose) {
+      camera.position.set(pose.x, pose.y, pose.z)
+      if (motion) {
+        motion.x = pose.x
+        motion.z = pose.z
+      }
+      yaw = pose.yaw
+      pitch = pose.pitch
+      camera.rotation.order = 'YXZ'
+      camera.rotation.set(pitch, yaw, 0)
+    }
+  } else {
+    movePlayer(deltaSeconds)
+  }
+  if (camera && motion) environment?.update(camera, nowSec, motion.groundClearance, fxState.value)
   viewer.update()
   viewer.render()
   if (renderer && camera) environment?.renderNearDetail(renderer, camera)
@@ -350,11 +421,12 @@ onMounted(async () => {
     }
 
     renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, data.garden ? 1.75 : 1.5))
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5))
     renderer.setClearColor(0x101719, 1)
     element.appendChild(renderer.domElement)
+    renderer.domElement.addEventListener('webglcontextlost', (e) => { e.preventDefault(); console.warn('WebGL context lost, preventing crash'); })
 
-    camera = new THREE.PerspectiveCamera(58, 1, 0.02, 1500)
+    camera = new THREE.PerspectiveCamera(58, 1, 0.15, 1500)
     camera.up.set(0, 1, 0)
     const profile = data.garden
     if (profile) {
@@ -370,14 +442,15 @@ onMounted(async () => {
       camera,
       selfDrivenMode: false,
       useBuiltInControls: false,
-      sharedMemoryForWorkers: false,
+      sharedMemoryForWorkers: Boolean(window.crossOriginIsolated),
       gpuAcceleratedSort: false,
-      integerBasedSort: false,
+      integerBasedSort: true,
+      splatSortDistanceMapPrecision: 16,
       halfPrecisionCovariancesOnGPU: true,
-      // Limit the screen coverage of oversized splats close to the walking camera.
-      maxScreenSpaceSplatSize: profile ? 320 : undefined,
+      // Limit the screen coverage of oversized splats close to the walking camera to prevent GPU TDR crashes.
+      maxScreenSpaceSplatSize: 256,
       freeIntermediateSplatData: true,
-      sphericalHarmonicsDegree: 2,
+      sphericalHarmonicsDegree: 1,
       renderMode: RenderMode.Always,
       sceneRevealMode: profile ? SceneRevealMode.Instant : undefined,
       logLevel: LogLevel.None,
@@ -385,15 +458,16 @@ onMounted(async () => {
     resizeScene()
 
     const activeViewer = viewer
+    const customTf = data.custom_transform
     const modelLoad = activeViewer.addSplatScene(data.model_url, {
       // The backend URL has no file extension; avoid format inference from its path.
       format: SceneFormat.KSplat,
       showLoadingUI: false,
       splatAlphaRemovalThreshold: 5,
-      position: profile?.modelPosition ?? [8.7518215, 32.66471, -2.003349],
-      rotation: profile?.modelRotation ?? [0.8112788, 0, 0.3221035, -0.48793045],
-      scale: profile ? [profile.modelScale, profile.modelScale, -profile.modelScale]
-        : [44.286705, 44.286705, -44.286705],
+      position: profile?.modelPosition ?? customTf?.model_position ?? [8.7518215, 32.66471, -2.003349],
+      rotation: profile?.modelRotation ?? customTf?.model_rotation ?? [0.8112788, 0, 0.3221035, -0.48793045],
+      scale: profile ? [profile.modelScale, profile.modelScale, profile.modelScaleZ ?? -profile.modelScale]
+        : (customTf?.model_scale ?? [44.286705, 44.286705, -44.286705]),
       onProgress: (percent: number, label?: string, state?: number) => {
         if (disposed || viewer !== activeViewer) return
         loadProgress.value = Math.max(0, Math.min(100, Math.round(percent)))
@@ -422,6 +496,8 @@ onMounted(async () => {
     if (disposed || viewer !== activeViewer) return
     loadState.value = 'ready'
     loadMessage.value = ''
+    const autoTour = new URLSearchParams(window.location.search).get('tour')
+    if (autoTour === 'orbit' || autoTour === 'lowpass' || autoTour === 'pavilion') setTour(autoTour)
   } catch (error) {
     if (disposed) return
     console.error('Failed to load the Fendai Flower scene.', error)
@@ -508,6 +584,59 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="loadState === 'ready'" class="crosshair" aria-hidden="true"><span></span><span></span></div>
+
+    <aside v-if="loadState === 'ready'" class="fx-panel" :class="{ collapsed: !showFxPanel }" @pointerdown.stop @click.stop>
+      <div class="fx-panel-head" @click="showFxPanel = !showFxPanel">
+        <span>✨ 动态演示与花期预测</span>
+        <span class="fx-toggle">{{ showFxPanel ? '收起' : '展开' }}</span>
+      </div>
+      <div v-if="showFxPanel" class="fx-panel-body">
+        <div class="fx-row">
+          <div class="fx-label"><span>波浪类型</span></div>
+          <div class="fx-chips fx-chips-2">
+            <button :class="{ active: fxState.windPattern === 'wave' }" @click="setWindPattern('wave')">整齐大波浪</button>
+            <button :class="{ active: fxState.windPattern === 'classic' }" @click="setWindPattern('classic')">经典原版浪</button>
+            <button :class="{ active: fxState.windPattern === 'turbulent' }" @click="setWindPattern('turbulent')">自然阵风</button>
+            <button :class="{ active: fxState.windPattern === 'ripple' }" @click="setWindPattern('ripple')">柔波微澜</button>
+          </div>
+        </div>
+        <div class="fx-row">
+          <div class="fx-label"><span>风力强度</span><strong>{{ Math.round(fxState.windStrength * 100) }}%</strong></div>
+          <input v-model.number="fxState.windStrength" type="range" min="0" max="1.5" step="0.05" />
+        </div>
+        <div class="fx-row">
+          <div class="fx-label"><span>风向角度</span><strong>{{ windAngleLabel }}</strong></div>
+          <input v-model.number="fxState.windAngle" type="range" min="0" max="360" step="5" />
+        </div>
+        <div class="fx-row">
+          <div class="fx-label"><span>花期演替</span><strong>{{ seasonLabel }}</strong></div>
+          <input v-model.number="fxState.season" type="range" min="0" max="1" step="0.02" />
+          <div class="fx-ticks"><span>初夏</span><span @click="fxState.season = 0.5" style="cursor:pointer;text-decoration:underline">盛花(原色)</span><span>深秋</span></div>
+        </div>
+        <div class="fx-row">
+          <div class="fx-label"><span>光影氛围</span></div>
+          <div class="fx-chips">
+            <button :class="{ active: fxState.lighting === 'noon' }" @click="setLighting('noon')">晴朗正午</button>
+            <button :class="{ active: fxState.lighting === 'sunset' }" @click="setLighting('sunset')">粉紫晚霞</button>
+            <button :class="{ active: fxState.lighting === 'dawn' }" @click="setLighting('dawn')">柔光清晨</button>
+          </div>
+        </div>
+        <div class="fx-row">
+          <div class="fx-label"><span>自动电影巡航</span></div>
+          <div class="fx-chips">
+            <button :class="{ active: fxState.tour === 'orbit' }" @click="setTour('orbit')">全景俯瞰</button>
+            <button :class="{ active: fxState.tour === 'lowpass' }" @click="setTour('lowpass')">低空掠花</button>
+            <button :class="{ active: fxState.tour === 'pavilion' }" @click="setTour('pavilion')">凉亭环拍</button>
+          </div>
+        </div>
+        <div class="fx-row fx-inline">
+          <span>飘散花絮粒子</span>
+          <button class="fx-switch" :class="{ active: fxState.particles }" @click="fxState.particles = !fxState.particles">
+            {{ fxState.particles ? '已开启' : '已关闭' }}
+          </button>
+        </div>
+      </div>
+    </aside>
 
     <footer class="scene-footer">
       <div class="model-caption">
@@ -984,5 +1113,103 @@ onBeforeUnmount(() => {
   .scene-actions { gap: 4px; }
   .icon-button { width: 31px; height: 31px; }
   .touch-controls { padding: 0 12px; }
+}
+
+.fx-panel {
+  position: absolute;
+  top: 76px;
+  right: 18px;
+  z-index: 24;
+  width: 268px;
+  border-radius: 14px;
+  background: rgba(16, 23, 25, 0.72);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+  color: #f4f7f8;
+  font-size: 12px;
+  user-select: none;
+}
+.fx-panel.collapsed {
+  width: auto;
+}
+.fx-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fx-toggle {
+  font-size: 11px;
+  opacity: 0.75;
+}
+.fx-panel-body {
+  padding: 0 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  padding-top: 10px;
+}
+.fx-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.fx-inline {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+.fx-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  opacity: 0.9;
+}
+.fx-label strong {
+  color: #ffb7d5;
+  font-weight: 600;
+}
+.fx-row input[type="range"] {
+  width: 100%;
+  accent-color: #f472b6;
+  cursor: pointer;
+}
+.fx-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  opacity: 0.68;
+}
+.fx-chips {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.fx-chips-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+.fx-chips button, .fx-switch {
+  padding: 5px 6px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.07);
+  color: #f4f7f8;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.fx-chips button:hover, .fx-switch:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+.fx-chips button.active, .fx-switch.active {
+  background: rgba(244, 114, 182, 0.34);
+  border-color: rgba(244, 114, 182, 0.85);
+  color: #fff;
+  font-weight: 600;
 }
 </style>
