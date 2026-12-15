@@ -42,7 +42,29 @@ async def lifespan(_app):
         wall_analysis.wake.set()
 
 
+class CrossOriginIsolationMiddleware:
+    """Enable crossOriginIsolated on localhost/HTTPS so 3DGS workers use zero-copy SharedArrayBuffer."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+                headers.setdefault("Cross-Origin-Embedder-Policy", "credentialless")
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 app = FastAPI(title='园区无人机巡检系统', lifespan=lifespan)
+app.add_middleware(CrossOriginIsolationMiddleware)
 
 
 class ETagNotModifiedMiddleware:

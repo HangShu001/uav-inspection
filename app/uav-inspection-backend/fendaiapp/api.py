@@ -1,4 +1,5 @@
 """Serve the optional flower scene without an inference runtime."""
+import json
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
@@ -11,6 +12,16 @@ router = APIRouter()
 
 def scene_model_path():
     return backend_path('fendaidata', 'scenes', 'fendai-flower.ksplat')
+
+
+def _load_custom_scene_meta(model_path):
+    meta_path = model_path.with_suffix('.meta.json')
+    if not meta_path.is_file():
+        return None
+    try:
+        return json.loads(meta_path.read_text(encoding='utf-8'))
+    except Exception:
+        return None
 
 
 @router.get('/scene')
@@ -34,6 +45,22 @@ def scene():
                 'crop', 'modelBytes', 'modelSha256', 'pointCount',
             }},
         )
+    elif path.is_file():
+        custom_meta = _load_custom_scene_meta(path)
+        if isinstance(custom_meta, dict):
+            if isinstance(custom_meta.get('point_count'), int):
+                data['point_count'] = custom_meta['point_count']
+            if isinstance(custom_meta.get('training_iterations'), int):
+                data['training_iterations'] = custom_meta['training_iterations']
+            if isinstance(custom_meta.get('garden'), dict):
+                data['garden'] = custom_meta['garden']
+            elif all(k in custom_meta for k in ('model_position', 'model_rotation', 'model_scale', 'spawn')):
+                data['custom_transform'] = {
+                    'model_position': custom_meta['model_position'],
+                    'model_rotation': custom_meta['model_rotation'],
+                    'model_scale': custom_meta['model_scale'],
+                    'spawn': custom_meta['spawn'],
+                }
     return {'code': 200, 'data': data}
 
 
