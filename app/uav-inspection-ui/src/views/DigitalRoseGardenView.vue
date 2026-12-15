@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { getPointCloudScene, type PointCloudScene } from '../api1/vegetation'
+import PointCloudDetectionViewer from '../components/PointCloudDetectionViewer.vue'
 import {
-  Activity,
   ArrowLeft,
   Bot,
   CalendarDays,
-  Camera,
+  ChevronLeft,
   ChevronRight,
   ClipboardList,
   Droplets,
@@ -14,8 +15,8 @@ import {
   Gauge,
   Leaf,
   MapPinned,
+  Maximize,
   Route,
-  ScanLine,
   ShieldAlert,
   Sprout,
   Sun,
@@ -48,10 +49,7 @@ interface RosePlot {
   temperature: number
   wind: number
   lastFlight: string
-  x: number
-  y: number
-  w: number
-  h: number
+  taskKey: string
   color: string
   note: string
   trend: number[]
@@ -64,7 +62,8 @@ const selectedPlotId = ref('A1')
 const plots: RosePlot[] = [
   {
     id: 'A1',
-    name: 'A1 晨露区',
+    name: '玫瑰园1号地',
+    taskKey: 'task_04_meiguiyuan_1',
     variety: '卡罗拉',
     phase: '盛花期',
     status: 'healthy',
@@ -78,10 +77,6 @@ const plots: RosePlot[] = [
     temperature: 24.6,
     wind: 2.1,
     lastFlight: '09:30',
-    x: 7,
-    y: 10,
-    w: 37,
-    h: 34,
     color: '#e11d48',
     note: '冠层密度稳定，花苞转开比例高，适合安排采收复核。',
     trend: [62, 66, 68, 71, 75, 79, 82],
@@ -92,7 +87,8 @@ const plots: RosePlot[] = [
   },
   {
     id: 'A2',
-    name: 'A2 云锦区',
+    name: '玫瑰园2号地',
+    taskKey: 'task_03_meiguiyuan_2',
     variety: '粉佳人',
     phase: '初花期',
     status: 'watch',
@@ -106,10 +102,6 @@ const plots: RosePlot[] = [
     temperature: 25.2,
     wind: 2.4,
     lastFlight: '09:46',
-    x: 49,
-    y: 10,
-    w: 28,
-    h: 34,
     color: '#db2777',
     note: '土壤水分略低，东侧两列长势偏慢，建议追加一次滴灌。',
     trend: [38, 41, 43, 46, 50, 52, 54],
@@ -120,7 +112,8 @@ const plots: RosePlot[] = [
   },
   {
     id: 'B1',
-    name: 'B1 风铃区',
+    name: '玫瑰园3号地',
+    taskKey: 'task_05_meiguiyuan_3',
     variety: '自由精神',
     phase: '营养生长期',
     status: 'healthy',
@@ -134,72 +127,12 @@ const plots: RosePlot[] = [
     temperature: 23.9,
     wind: 1.8,
     lastFlight: '08:58',
-    x: 7,
-    y: 52,
-    w: 31,
-    h: 35,
     color: '#059669',
     note: '新梢生长一致，冠幅扩张良好，短期以养护观察为主。',
     trend: [22, 23, 25, 27, 29, 30, 31],
     tasks: [
       { id: 'T-1018', title: '长势指数归档', owner: '数字档案', time: '09:05', status: 'ready' },
       { id: 'T-1017', title: '叶面颜色复测', owner: 'AI 调度', time: '明日', status: 'pending' },
-    ],
-  },
-  {
-    id: 'B2',
-    name: 'B2 星河区',
-    variety: '朱丽叶',
-    phase: '盛花期',
-    status: 'urgent',
-    area: 10.4,
-    plantCount: 3050,
-    bloomRate: 76,
-    health: 79,
-    moisture: 58,
-    pestRisk: 36,
-    predictedYield: 1045,
-    temperature: 26.1,
-    wind: 2.9,
-    lastFlight: '10:08',
-    x: 44,
-    y: 53,
-    w: 33,
-    h: 34,
-    color: '#f59e0b',
-    note: '南侧边界出现病害疑似点，需优先复飞并触发人工确认。',
-    trend: [58, 60, 64, 68, 71, 74, 76],
-    tasks: [
-      { id: 'T-1042', title: '病害疑似点复飞', owner: '无人机 03', time: '10:40', status: 'running' },
-      { id: 'T-1041', title: '人工巡检派单', owner: '园艺组', time: '11:30', status: 'pending' },
-    ],
-  },
-  {
-    id: 'C1',
-    name: 'C1 月影区',
-    variety: '蜜桃雪山',
-    phase: '采后恢复',
-    status: 'healthy',
-    area: 8.2,
-    plantCount: 2460,
-    bloomRate: 18,
-    health: 90,
-    moisture: 72,
-    pestRisk: 10,
-    predictedYield: 620,
-    temperature: 23.4,
-    wind: 1.5,
-    lastFlight: '08:42',
-    x: 82,
-    y: 21,
-    w: 12,
-    h: 63,
-    color: '#0ea5e9',
-    note: '采后恢复平稳，水肥状态充足，可进入下轮修剪排程。',
-    trend: [41, 36, 31, 26, 22, 19, 18],
-    tasks: [
-      { id: 'T-1008', title: '采后恢复记录', owner: '数字档案', time: '08:50', status: 'ready' },
-      { id: 'T-1007', title: '修剪计划生成', owner: 'AI 调度', time: '明日', status: 'pending' },
     ],
   },
 ]
@@ -246,13 +179,40 @@ const taskStatusText = {
   pending: '待排程',
 } as const
 
-const mapStyle = (plot: RosePlot) => ({
-  left: `${plot.x}%`,
-  top: `${plot.y}%`,
-  width: `${plot.w}%`,
-  height: `${plot.h}%`,
-  '--plot-color': plot.color,
-})
+const viewer = ref<InstanceType<typeof PointCloudDetectionViewer> | null>(null)
+const stage = ref<HTMLElement | null>(null)
+const fullscreenError = ref('')
+const scene = ref<PointCloudScene | null>(null)
+
+function stepPlot(direction: number) {
+  const index = plots.findIndex((plot) => plot.id === selectedPlotId.value)
+  selectedPlotId.value = plots[(index + direction + plots.length) % plots.length]!.id
+}
+
+async function toggleFullscreen() {
+  fullscreenError.value = ''
+  try {
+    if (document.fullscreenElement === stage.value) await document.exitFullscreen()
+    else await stage.value?.requestFullscreen()
+  } catch {
+    fullscreenError.value = '当前浏览器无法进入全屏'
+  }
+}
+const sceneError = ref('')
+const retryCount = ref(0)
+
+watch([() => selectedPlot.value.taskKey, retryCount], async ([key], _, onCleanup) => {
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  scene.value = null
+  sceneError.value = ''
+  try {
+    const response = await getPointCloudScene(key)
+    if (!cancelled) scene.value = response.data
+  } catch {
+    if (!cancelled) sceneError.value = '这块地的点云暂时无法加载'
+  }
+}, { immediate: true })
 
 const metricBars = computed(() => [
   { label: '开花率', value: selectedPlot.value.bloomRate, color: 'bg-rose-500' },
@@ -265,9 +225,9 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
 </script>
 
 <template>
-  <div class="mobile-page min-h-screen bg-slate-100 text-slate-900">
+  <div class="mobile-page rose-page bg-slate-100 text-slate-900">
     <header class="border-b border-slate-200 bg-white">
-      <div class="mx-auto flex min-h-16 max-w-[1500px] flex-col gap-3 px-4 py-3 md:flex-row md:items-center md:justify-between md:px-8">
+      <div class="flex min-h-16 flex-col gap-2 px-3 py-2 md:flex-row md:items-center md:justify-between">
         <div class="flex min-w-0 items-center gap-3">
           <button
             class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
@@ -277,23 +237,23 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
             <ArrowLeft :size="18" />
           </button>
           <div class="min-w-0">
-            <h1 class="text-2xl font-bold text-slate-950">数字玫瑰园</h1>
+            <h1 class="text-xl font-bold text-slate-950">数字玫瑰园</h1>
           </div>
         </div>
-        <div class="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
-          <div class="rounded-lg border border-slate-200 bg-white px-3 py-2">
+        <div class="grid grid-cols-2 gap-x-5 gap-y-2 text-sm sm:grid-cols-4">
+          <div class="border-l border-slate-200 pl-3">
             <div class="text-xs text-slate-500">总面积</div>
             <div class="font-semibold">{{ gardenTotals.area.toFixed(1) }} 亩</div>
           </div>
-          <div class="rounded-lg border border-slate-200 bg-white px-3 py-2">
+          <div class="border-l border-slate-200 pl-3">
             <div class="text-xs text-slate-500">预测产量</div>
             <div class="font-semibold">{{ gardenTotals.yieldTotal }} kg</div>
           </div>
-          <div class="rounded-lg border border-slate-200 bg-white px-3 py-2">
+          <div class="border-l border-slate-200 pl-3">
             <div class="text-xs text-slate-500">健康均值</div>
             <div class="font-semibold">{{ gardenTotals.health }}%</div>
           </div>
-          <div class="rounded-lg border border-slate-200 bg-white px-3 py-2">
+          <div class="border-l border-slate-200 pl-3">
             <div class="text-xs text-slate-500">待关注</div>
             <div class="font-semibold">{{ gardenTotals.riskCount }} 块</div>
           </div>
@@ -301,9 +261,9 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
       </div>
     </header>
 
-    <main class="mx-auto grid max-w-[1500px] gap-4 px-4 py-4 md:px-8 xl:grid-cols-[300px_minmax(0,1fr)_340px]">
-      <aside class="flex flex-col gap-3">
-        <div class="rounded-lg border border-slate-200 bg-white p-4">
+    <main class="rose-layout">
+      <aside class="rose-side flex flex-col gap-2">
+        <div class="rounded-lg border border-slate-200 bg-white p-3">
           <div class="mb-3 flex items-center justify-between">
             <div class="flex items-center gap-2 font-semibold">
               <MapPinned :size="18" class="text-rose-600" />
@@ -316,8 +276,10 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
               v-for="plot in plots"
               :key="plot.id"
               :data-testid="`plot-list-${plot.id}`"
-              class="rounded-lg border p-3 text-left transition hover:border-rose-200 hover:bg-rose-50"
+              class="rounded-lg border p-2.5 text-left transition hover:border-rose-200 hover:bg-rose-50"
               :class="selectedPlot.id === plot.id ? 'border-rose-300 bg-rose-50 shadow-sm' : 'border-slate-200 bg-white'"
+              type="button"
+              :aria-pressed="selectedPlot.id === plot.id"
               @click="selectedPlotId = plot.id"
             >
               <div class="flex items-start justify-between gap-3">
@@ -330,25 +292,11 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
                 </div>
                 <span class="shrink-0 rounded-lg border px-2 py-0.5 text-xs font-semibold" :class="statusClass[plot.status]">{{ statusText[plot.status] }}</span>
               </div>
-              <div class="mt-3 grid grid-cols-3 gap-2 text-xs">
-                <div>
-                  <div class="text-slate-400">开花</div>
-                  <div class="font-semibold">{{ plot.bloomRate }}%</div>
-                </div>
-                <div>
-                  <div class="text-slate-400">健康</div>
-                  <div class="font-semibold">{{ plot.health }}%</div>
-                </div>
-                <div>
-                  <div class="text-slate-400">风险</div>
-                  <div class="font-semibold">{{ plot.pestRisk }}%</div>
-                </div>
-              </div>
             </button>
           </div>
         </div>
 
-        <div class="rounded-lg border border-slate-200 bg-white p-4">
+        <div class="rounded-lg border border-slate-200 bg-white p-3">
           <div class="mb-3 flex items-center gap-2 font-semibold">
             <Bot :size="18" class="text-sky-600" />
             AI 建议
@@ -367,84 +315,7 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
             </div>
           </div>
         </div>
-      </aside>
-
-      <section class="flex min-w-0 flex-col gap-4">
-        <div class="rounded-lg border border-slate-200 bg-white p-4">
-          <div class="mb-3 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-            <div>
-              <div class="flex items-center gap-2 font-semibold">
-                <Route :size="18" class="text-emerald-600" />
-                园区态势图
-              </div>
-              <div class="mt-1 text-sm text-slate-500">{{ selectedPlot.name }} · {{ selectedPlot.variety }} · {{ selectedPlot.phase }}</div>
-            </div>
-            <div class="flex flex-wrap gap-2">
-              <span class="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">
-                <ScanLine :size="14" />
-                低空巡检
-              </span>
-              <span class="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-semibold text-sky-700">
-                <Camera :size="14" />
-                正射更新
-              </span>
-            </div>
-          </div>
-
-          <div class="relative min-h-[420px] overflow-hidden rounded-lg border border-slate-200 bg-[#e7efe7]">
-            <div class="absolute inset-0 opacity-60 [background-image:linear-gradient(90deg,rgba(15,23,42,0.06)_1px,transparent_1px),linear-gradient(rgba(15,23,42,0.06)_1px,transparent_1px)] [background-size:40px_40px]"></div>
-            <div class="absolute left-[3%] top-[47%] h-[6%] w-[74%] rounded-lg bg-slate-300/70"></div>
-            <div class="absolute left-[78%] top-[8%] h-[80%] w-[2.5%] rounded-lg bg-slate-300/70"></div>
-            <div class="absolute left-[4%] top-[8%] h-[82%] w-[2%] rounded-lg bg-emerald-900/20"></div>
-            <div class="absolute bottom-[6%] left-[8%] right-[7%] h-[3%] rounded-lg bg-emerald-900/20"></div>
-
-            <button
-              v-for="plot in plots"
-              :key="plot.id"
-              :data-testid="`map-plot-${plot.id}`"
-              class="absolute flex flex-col justify-between rounded-lg border-2 bg-white/80 p-3 text-left shadow-sm transition hover:scale-[1.01]"
-              :class="selectedPlot.id === plot.id ? 'border-rose-500 ring-4 ring-rose-100' : 'border-white/90'"
-              :style="mapStyle(plot)"
-              @click="selectedPlotId = plot.id"
-            >
-              <div class="flex items-start justify-between gap-2">
-                <div class="min-w-0">
-                  <div class="truncate text-sm font-bold text-slate-950">{{ plot.name }}</div>
-                  <div class="mt-0.5 truncate text-xs text-slate-600">{{ plot.variety }}</div>
-                </div>
-                <span class="h-3 w-3 shrink-0 rounded-full" :style="{ backgroundColor: plot.color }"></span>
-              </div>
-              <div class="grid grid-cols-2 gap-1 text-xs text-slate-700">
-                <span>开花 {{ plot.bloomRate }}%</span>
-                <span>健康 {{ plot.health }}%</span>
-              </div>
-              <div class="h-1.5 overflow-hidden rounded-full bg-slate-200">
-                <div class="h-full rounded-full" :style="{ width: `${plot.health}%`, backgroundColor: plot.color }"></div>
-              </div>
-            </button>
-
-            <div class="absolute left-[12%] top-[39%] flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-sm">
-              <Activity :size="15" class="text-emerald-600" />
-              UAV-02
-            </div>
-            <div class="absolute left-[28%] top-[41%] h-1 w-[28%] rounded-full bg-emerald-500"></div>
-            <div class="absolute left-[54%] top-[38%] h-4 w-4 rounded-full border-4 border-white bg-emerald-500 shadow"></div>
-          </div>
-        </div>
-
-        <div class="grid gap-3 md:grid-cols-4">
-          <div v-for="bar in metricBars" :key="bar.label" class="rounded-lg border border-slate-200 bg-white p-4">
-            <div class="flex items-center justify-between text-sm">
-              <span class="text-slate-500">{{ bar.label }}</span>
-              <span class="font-bold">{{ bar.value }}%</span>
-            </div>
-            <div class="mt-3 h-2 overflow-hidden rounded-full bg-slate-100">
-              <div class="h-full rounded-full transition-all" :class="bar.color" :style="{ width: `${bar.value}%` }"></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="rounded-lg border border-slate-200 bg-white p-4">
+        <div class="rounded-lg border border-slate-200 bg-white p-3">
           <div class="mb-3 flex items-center justify-between">
             <div class="flex items-center gap-2 font-semibold">
               <ClipboardList :size="18" class="text-slate-700" />
@@ -452,8 +323,8 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
             </div>
             <span class="text-xs text-slate-500">{{ allTasks.length }} 条记录</span>
           </div>
-          <div class="grid gap-2 lg:grid-cols-2">
-            <div v-for="task in allTasks" :key="task.id" class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+          <div class="grid gap-1.5">
+            <div v-for="task in allTasks" :key="task.id" class="rounded-lg border border-slate-200 bg-slate-50 p-2">
               <div class="flex items-start justify-between gap-3">
                 <div class="min-w-0">
                   <div class="truncate font-semibold text-slate-900">{{ task.title }}</div>
@@ -464,10 +335,65 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
             </div>
           </div>
         </div>
+      </aside>
+
+      <section class="rose-center flex min-w-0 flex-col gap-2">
+        <div ref="stage" class="rose-stage flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-slate-200 bg-white"
+          tabindex="0" aria-label="地块点云，使用左右方向键切换地块"
+          @keydown.left.prevent="stepPlot(-1)" @keydown.right.prevent="stepPlot(1)">
+          <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+            <div>
+              <h2 class="flex items-center gap-2 font-semibold">
+                <Route :size="18" class="text-emerald-600" />
+                地块三维点云
+              </h2>
+              <p class="mt-1 text-sm text-slate-500">{{ selectedPlot.name }} · 来源于绿化面积测量</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" class="rose-tool" aria-label="上一块地" title="上一块地" @click="stepPlot(-1)"><ChevronLeft :size="17" /></button>
+              <button type="button" class="rose-tool" aria-label="下一块地" title="下一块地" @click="stepPlot(1)"><ChevronRight :size="17" /></button>
+              <button type="button" class="rose-tool" :disabled="!scene || Boolean(sceneError)" @click="viewer?.resetView()">重置视角</button>
+              <button v-if="stage?.requestFullscreen" type="button" class="rose-tool" @click="toggleFullscreen"><Maximize :size="15" /> 全屏</button>
+            </div>
+          </div>
+          <div class="rose-model relative flex-1 overflow-hidden bg-[#07121d]">
+            <PointCloudDetectionViewer
+              v-if="scene && !sceneError"
+              :key="scene.task_key"
+              ref="viewer"
+              :scene-data="scene"
+              :detections="[]"
+              :show-detections="false"
+              :selected-tree-id="null"
+              view-mode="boxes"
+              compact
+              :point-size="0.28"
+              @error="sceneError = $event"
+            />
+            <div v-else class="flex h-full flex-col items-center justify-center gap-3 px-4 text-center text-sm text-slate-200" role="status">
+              <span>{{ sceneError || '正在加载地块点云…' }}</span>
+              <button v-if="sceneError" type="button" class="rounded-lg border border-white/30 px-3 py-2" @click="retryCount += 1">重新加载</button>
+            </div>
+          </div>
+          <p class="px-3 py-2 text-xs text-slate-500" aria-live="polite">{{ fullscreenError || '拖动旋转 · 滚动或双指缩放 · ← → 切换地块' }}</p>
+        </div>
+
+        <div class="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-4">
+          <div v-for="bar in metricBars" :key="bar.label" class="rounded-lg border border-slate-200 bg-white p-3">
+            <div class="flex items-center justify-between text-sm">
+              <span class="text-slate-500">{{ bar.label }}</span>
+              <span class="font-bold">{{ bar.value }}%</span>
+            </div>
+            <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
+              <div class="h-full rounded-full transition-all" :class="bar.color" :style="{ width: `${bar.value}%` }"></div>
+            </div>
+          </div>
+        </div>
+
       </section>
 
-      <aside class="flex flex-col gap-4">
-        <div class="rounded-lg border border-slate-200 bg-white p-4">
+      <aside class="rose-side flex flex-col gap-2">
+        <div class="rounded-lg border border-slate-200 bg-white p-3">
           <div class="mb-3 flex items-center justify-between">
             <div class="flex items-center gap-2 font-semibold">
               <Flower2 :size="18" class="text-rose-600" />
@@ -502,20 +428,20 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
           </div>
         </div>
 
-        <div class="rounded-lg border border-slate-200 bg-white p-4">
+        <div class="rounded-lg border border-slate-200 bg-white p-3">
           <div class="mb-3 flex items-center gap-2 font-semibold">
             <Leaf :size="18" class="text-emerald-600" />
             生长曲线
           </div>
-          <div class="flex h-36 items-end gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
-            <div v-for="(point, index) in selectedTrend" :key="index" class="flex flex-1 flex-col items-center gap-2">
+          <div class="flex h-24 items-end gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div v-for="(point, index) in selectedTrend" :key="index" class="flex h-full flex-1 flex-col items-center justify-end gap-1">
               <div class="w-full rounded-t bg-rose-500 transition-all" :style="{ height: `${point.height}%` }"></div>
               <span class="text-[11px] text-slate-500">{{ point.value }}</span>
             </div>
           </div>
         </div>
 
-        <div class="rounded-lg border border-slate-200 bg-white p-4">
+        <div class="rounded-lg border border-slate-200 bg-white p-3">
           <div class="mb-3 flex items-center gap-2 font-semibold">
             <ShieldAlert :size="18" class="text-amber-600" />
             风险与环境
@@ -547,3 +473,37 @@ const allTasks = computed(() => plots.flatMap((plot) => plot.tasks.map((task) =>
     </main>
   </div>
 </template>
+
+<style scoped>
+.rose-page { min-height: 100dvh; }
+.rose-layout { display: grid; gap: 8px; padding: 8px; }
+.rose-center { order: -1; }
+.rose-model { min-height: clamp(300px, 55dvh, 540px); }
+.rose-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 0 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  color: #334155;
+  font-size: 0.8125rem;
+}
+.rose-tool:hover:not(:disabled) { background: #f1f5f9; }
+.rose-tool:disabled { opacity: 0.4; }
+.rose-stage:fullscreen { width: 100%; height: 100%; border: 0; border-radius: 0; }
+@media (min-width: 1100px) {
+  .rose-page { height: 100dvh; display: flex; flex-direction: column; }
+  .rose-layout {
+    flex: 1;
+    min-height: 0;
+    grid-template-columns: clamp(220px, 17vw, 290px) minmax(0, 1fr) clamp(240px, 19vw, 320px);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .rose-center { order: 0; min-height: 0; }
+  .rose-side { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+  .rose-side > * { flex-shrink: 0; }
+  .rose-model { min-height: 0; }
+}
+</style>

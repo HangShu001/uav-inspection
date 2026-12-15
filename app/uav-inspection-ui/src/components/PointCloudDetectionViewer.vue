@@ -13,6 +13,7 @@ const props = defineProps<{
   viewMode: 'boxes' | 'single'
   pointSize: number
   colorMode?: 'rgb' | 'green'
+  compact?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -406,7 +407,7 @@ defineExpose({ resetView })
 </script>
 
 <template>
-  <div ref="container" class="relative h-full min-h-[520px] w-full overflow-hidden bg-[#07121d]" data-testid="point-cloud-viewer">
+  <div ref="container" class="relative h-full w-full overflow-hidden bg-[#07121d]" :class="{ 'min-h-[520px]': !compact }" data-testid="point-cloud-viewer">
     <div class="pointer-events-none absolute left-4 top-4 z-10 flex flex-wrap gap-2 text-[11px] text-slate-200">
       <span class="border border-white/15 bg-slate-950/75 px-2 py-1">{{ pointCount.toLocaleString('zh-CN') }} 显示点</span>
       <span v-if="sceneData" class="border border-white/15 bg-slate-950/75 px-2 py-1">EPSG:{{ sceneData.epsg }}</span>
