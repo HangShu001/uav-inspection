@@ -71,6 +71,8 @@ cd deploy && ./deploy.sh update                          # = compose pull + up -
 
 只做 `git pull` 是不够的：代码更新了但镜像没换，容器里跑的还是旧代码。
 
+合并内容涉及依赖清单变更（`requirements*.txt`、`package.json` / `package-lock.json`）时也一样：新版依赖只在 `build_and_push.sh` 构建镜像时按锁文件重装，不重建镜像不会生效。
+
 ---
 
 ## 5. 挂到 nginx 子路径（可选）
@@ -111,11 +113,20 @@ location ^~ /uav/ {
 
 **屋顶权重具体落点**：分类选 `roof-model`，**子目录留空**，传 `.pt` 或 `.onnx`。系统按格式自动保存为 `roof-best.pt` / `roof-best.onnx`，**不需要手动改名**，落在容器内 `/data/uav-inspection-backend/roofapp/`（即宿主卷 `uav-data` 里对应路径）。
 
+**数字玫瑰园点云（`/uav/rose-digital`）**：该页面复用绿化面积测量的点云，需要数据卷里已有下面两项，缺任一项页面会提示「这块地的点云暂时无法加载」：
+
+| 卷内路径 | 内容 | 素材上传分类（子目录） |
+|---|---|---|
+| `/data/measurement_data/pointcloud_web/task_03_meiguiyuan_2`、`task_04_meiguiyuan_1`、`task_05_meiguiyuan_3` | 各含 `scene.json` + `scene.ply` | `measurement-data`，子目录填 `pointcloud_web/任务编号` |
+| `/data/models/green_area_gnb_v1` | `model.json`（可选 `metrics.json`、`confusion_matrix.png`） | `models`，子目录填 `green_area_gnb_v1` |
+
+仓库自带的 `data/vegetation/` 数据包（66 MB，manifest 校验）已包含这三块地的点云与模型，可直接取用上传；若服务器之前只装了信息学院地块的数据包，需要把玫瑰园这三块补上。
+
 ---
 
 ## 7. 已知状态（不是故障，别当 bug 追）
 
-- **屋顶巡检模块当前没有任何权重**。仓库从未包含 `roof-best.pt` / `roof-best.onnx`，也不含训练脚本（`roofapp/` 下没有 `tools/`）。
+- **屋顶巡检模块当前没有任何权重**。仓库从未包含 `roof-best.pt` / `roof-best.onnx`（训练脚本见 `app/uav-inspection-backend/roofapp/tools/train_roof_models.py`，数据集与权重不随仓库分发）。
   因此部署后打开 `/roof` 会看到：
   ```json
   {"ready":false,"name":"","message":"请添加屋顶巡检模型。"}
@@ -136,6 +147,7 @@ location ^~ /uav/ {
 | 前端可访问 | 浏览器开 `http://<host>/uav/` | 首页正常渲染，不空白 |
 | 子路径 API 通 | `curl http://<host>/uav/api/health` | 同健康检查 |
 | 屋顶模块状态 | `curl http://127.0.0.1:18020/api/v1/roof/model` | `ready:false` 属正常，见第 7 节 |
+| 玫瑰园点云数据 | 浏览器开 `http://<host>/uav/rose-digital`（登录后） | 三块地可切换、点云正常显示；缺数据会提示「这块地的点云暂时无法加载」，见第 6 节 |
 
 ---
 
@@ -147,9 +159,10 @@ location ^~ /uav/ {
 | `/uav/` 404 或静态资源 404 | 三处前缀不一致 | 核对 nginx 片段 / `VITE_BASE` / `UAV_URL_PREFIX` |
 | `inference_dependencies_installed: false` | 构建时 `UAV_INSTALL_INFERENCE=0` | 用默认值 1 重新构建 |
 | 屋顶 `ready:false` | 没上传权重 | 见第 6、7 节 |
+| 玫瑰园页面提示「这块地的点云暂时无法加载」 | 数据卷缺玫瑰园三块地的点云或 `models/green_area_gnb_v1` | 见第 6 节上传 |
 | `docker: command not found` | Docker 未安装或不在 `PATH` | 装 Docker，或确认执行用户有权限 |
 | `compose pull` 拉不到镜像 | `.env` 里 `UAV_IMAGE` 与实际推送的不一致 | 统一 registry 地址与镜像名 |
 
 ---
 
-*最后更新：2026-12-14 · 仓库维护方维护本文档，部署方如有不符实际之处请提 issue。*
+*最后更新：2026-12-15 · 仓库维护方维护本文档，部署方如有不符实际之处请提 issue。*
