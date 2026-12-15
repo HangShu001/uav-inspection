@@ -74,37 +74,3 @@ export interface PatrolTask {
   videoUrl?: string;
   srtUrl?: string;
 }
-
-import * as L from 'leaflet';
-
-declare module 'leaflet' {
-  // 1. 定义热力图层实例的接口
-  interface HeatLayer extends L.Layer {
-    setLatLngs(latlngs: L.HeatLatLngTuple[]): this;
-    addLatLng(latlng: L.HeatLatLngTuple): this;
-    setOptions(options: HeatLayerOptions): this;
-    redraw(): this;
-  }
-
-  // 2. 定义热力图配置项接口
-  interface HeatLayerOptions {
-    minOpacity?: number;
-    maxZoom?: number;
-    max?: number;
-    radius?: number;
-    blur?: number;
-    gradient?: { [key: number]: string };
-  }
-
-  // 3. 将 heatLayer 函数挂载到 L 命名空间下
-  function heatLayer(
-    latlngs: L.HeatLatLngTuple[],
-    options?: HeatLayerOptions
-  ): HeatLayer;
-
-  // 4. 定义元组类型（经度、纬度、强度）
-  type HeatLatLngTuple = [number, number, number];
-}
-
-// 声明模块防止 import 报错
-declare module 'leaflet.heat';

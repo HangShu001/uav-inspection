@@ -22,7 +22,7 @@
 import { onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
-import 'leaflet.heat'
+import { HeatLayer } from 'leaflet.heat'
 import type { TrackTarget } from '../../../types/patrol'
 
 const props = defineProps<{
@@ -33,9 +33,13 @@ const props = defineProps<{
   showHeatLayer?: boolean
 }>()
 
+// leaflet.heat 1.x 的类型按 Leaflet 2 的泛型 L.Layer 声明，与 @types/leaflet 1.9 不兼容，
+// 继承来的 addTo/remove 会丢失，这里用交叉类型补齐。
+type HeatLayerInstance = L.Layer & { setLatLngs(latlngs: L.LatLngTuple[]): unknown }
+
 const mapContainer = ref<HTMLElement | null>(null)
 const mapInstance = shallowRef<L.Map | null>(null)
-const heatLayer = shallowRef<L.HeatLayer | null>(null)
+const heatLayer = shallowRef<HeatLayerInstance | null>(null)
 const baseLayer = shallowRef<L.TileLayer | null>(null)
 let resizeObserver: ResizeObserver | undefined
 
@@ -44,7 +48,7 @@ const zoomOut = () => mapInstance.value?.zoomOut()
 
 function updateHeatLayer(targets: TrackTarget[]) {
   if (!heatLayer.value) return
-  const heatPoints: L.HeatLatLngTuple[] = []
+  const heatPoints: L.LatLngTuple[] = []
   for (const { geoLat, geoLon } of targets) {
     if (typeof geoLat === 'number' && Math.abs(geoLat) <= 90 &&
         typeof geoLon === 'number' && Math.abs(geoLon) <= 180) {
@@ -68,13 +72,13 @@ onMounted(() => {
     errorTileUrl: 'https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
   })
 
-  heatLayer.value = L.heatLayer([], {
+  heatLayer.value = new HeatLayer([], {
     radius: 28,
     blur: 20,
     maxZoom: 17,
     minOpacity: 0.25,
     gradient: { 0.4: '#0ea5e9', 0.6: '#06b6d4', 0.75: '#10b981', 0.9: '#f59e0b', 1: '#ef4444' },
-  })
+  }) as unknown as HeatLayerInstance
 
   if (props.showBaseLayer !== false) {
     baseLayer.value.addTo(mapInstance.value)
