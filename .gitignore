@@ -15,6 +15,8 @@ app/uav-inspection-ui/node_modules/
 app/uav-inspection-ui/dist/
 app/delivery/
 *.log
+# 本机运行日志与验证截图（不进仓）
+logs/
 .DS_Store
 
 # Local account/session database
