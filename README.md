@@ -183,7 +183,7 @@ python app/deploy.py start
 模型上传权限通过 `UAV_WALL_ADMINS` 指定；没有权限时页面显示部署授权提示。
 各模块任务上传支持将可解码的视频转换为浏览器兼容 MP4，服务器需安装 `ffmpeg`；抽帧推理速度取决于模型与服务器配置。
 通信基站和玫瑰视频检测不再强制上传 SRT；没有字幕时可正常推理，定位与飞行数据暂不可用。
-屋顶现有功能是离线结果回放；病虫害使用玉米单株与密植离线包的交互回放，数字玫瑰园展示示例档案。玉米模块集成与部署说明见 [app/docs/maize-inspection.md](app/docs/maize-inspection.md)。
+屋顶巡检支持整段检测结果回放，并在播放时按外墙工作台同口径做实时抽帧检测：跨帧去重累计目标、可切换「实时 / 记录」两种类别统计口径；病虫害使用玉米单株与密植离线包的交互回放，数字玫瑰园展示示例档案。玉米模块集成与部署说明见 [app/docs/maize-inspection.md](app/docs/maize-inspection.md)。
 
 ![玉米单株与密植巡检工作台](docs/screenshots/maize-inspection.png)
 完整目录、安装命令、模块边界与验收步骤见 [业务模块恢复说明](app/docs/module-recovery.md)。

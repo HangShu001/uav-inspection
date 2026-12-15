@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { FilePlus2, Maximize, Minimize, ScanLine, Upload } from 'lucide-vue-next'
 import DetectionVideoFrame from '../components/common/DetectionVideoFrame.vue'
 import FlightTrace from '../components/common/FlightTrace.vue'
 import InfrastructureWorkspace from '../components/common/InfrastructureWorkspace.vue'
+import RoofDetectionOverlay from '../components/roof/RoofDetectionOverlay.vue'
+import RoofKindBar from '../components/roof/RoofKindBar.vue'
+import { roofKindColor, roofKindLabel, type RoofBox } from '../utils/roofKinds'
 import { findTelemetry, parseSrt, type TelemetryFrame } from '../utils/srtParser'
 import { webPath } from '../utils/webroot'
 
@@ -13,7 +16,7 @@ interface Task {
   video_url: string; srt_url: string; report_url: string; created_at: string; error: string
 }
 type BoundingBox = [number, number, number, number]
-interface DetectionBox { class_name: string; bbox: BoundingBox; confidence?: number }
+type DetectionBox = RoofBox
 interface Defect {
   id: string; class_name: string; confidence?: number; video_time_ms?: number
   review_status?: Review; screenshot_path?: string; bbox?: BoundingBox
@@ -44,12 +47,13 @@ const videoFullscreen = ref(false)
 const videoTime = ref(0)
 const videoDuration = ref(0)
 const playing = ref(false)
-const previewing = ref(false)
+const scanBusy = ref(false)
 const autoDetect = ref(true)
 const preview = ref<{ time: number; boxes: DetectionBox[] } | null>(null)
 const loadingTasks = ref(true)
 let previewRevision = 0
-let lastPreviewSecond = -1
+let scanTimer: number | undefined
+let scanAbort: AbortController | undefined
 const box = ref({ left: 0, top: 0, width: 0, height: 0 })
 const confidence = ref(0.3)
 const name = ref('')
@@ -92,13 +96,16 @@ const telemetry = computed(() => {
   return point && videoTime.value >= point.time && videoTime.value <= point.endTime ? point : null
 })
 const hasFlightData = computed(() => flightFrames.value.some(point => point.gpsAvailable || point.altitudeAvailable))
-const canPreview = computed(() => !!task.value?.video_url && videoDuration.value > 0 && model.value.ready
-  && !previewing.value && task.value?.status !== 'running' && busy.value !== 'analysis')
-function hasBox(item: Defect): item is Defect & DetectionBox {
-  const bounds = item.bbox
+const liveEnabled = computed(() => !!task.value?.video_url && videoDuration.value > 0 && model.value.ready
+  && task.value?.status !== 'running' && busy.value !== 'analysis')
+const canPreview = computed(() => liveEnabled.value)
+function validBbox(bounds: unknown): bounds is BoundingBox {
   return Array.isArray(bounds) && bounds.length === 4
-    && bounds.every(value => Number.isFinite(value) && value >= 0 && value <= 1)
+    && bounds.every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1)
     && bounds[2] > bounds[0] && bounds[3] > bounds[1]
+}
+function hasBox(item: Defect): item is Defect & DetectionBox {
+  return validBbox(item.bbox)
 }
 
 function boxesAtTime({ frames, sample_interval_ms }: DetectionPlayback, timeMs: number): DetectionBox[] {
@@ -113,9 +120,9 @@ function boxesAtTime({ frames, sample_interval_ms }: DetectionPlayback, timeMs: 
   return frame && timeMs - frame.video_time_ms <= Math.ceil(sample_interval_ms) ? frame.boxes : []
 }
 
-const displayedBoxes = computed((): DetectionBox[] => {
+// 记录口径：整段检测写库的逐帧框，暂停或未开实时检测时用来回看。
+const playbackBoxes = computed((): DetectionBox[] => {
   const timeMs = Math.round(videoTime.value * 1000)
-  if (preview.value && Math.abs(videoTime.value - preview.value.time) <= 1) return preview.value.boxes
   if (playback.value) {
     const recorded = boxesAtTime(playback.value, timeMs)
     if (recorded.length || !activeDefectId.value) return recorded
@@ -132,10 +139,120 @@ const displayedBoxes = computed((): DetectionBox[] => {
   )
 })
 
-const targetCounts = computed(() => {
-  const counts = new Map<string, number>()
-  for (const box of displayedBoxes.value) counts.set(box.class_name, (counts.get(box.class_name) || 0) + 1)
-  return [...counts]
+// 实时预览优先（1 秒内有效），过期后退回整段检测的逐帧记录。
+const overlayBoxes = computed((): DetectionBox[] => {
+  if (preview.value && Math.abs(videoTime.value - preview.value.time) <= 1) return preview.value.boxes
+  return playbackBoxes.value
+})
+
+// 播放中的实时累加：同一处缺陷在连续帧里会被反复检出，必须靠跨帧 ID 去重，
+// 否则每 100 ms 累加一次，几秒钟就能把 3 处刷成几十处。
+// 稳定 ID 由这里的跟踪器分配（后端 detect-frame 是无状态逐帧推理，不产 ID）：
+//  - 新目标 -> 新 ID（T1、T2…）并计数 +1；后续帧匹配到同一 ID -> 复用，不计数；
+//  - 匹配用归一化坐标（0~1），镜头移动/画面缩放仍能对上同一处；
+//  - TTL 按视频时间，不按抽帧数，也不按墙钟：暂停/后台节流都不会误清。
+// 短片（如 30 秒）里一处缺陷离开画面又回来，仍算同一处；长片用固定窗口避免远处误并。
+const LIVE_TRACK_TTL_SHORT = 30
+const LIVE_TRACK_TTL_LONG = 12
+const liveTtlSec = computed(() => (videoDuration.value > 0 && videoDuration.value <= 60)
+  ? LIVE_TRACK_TTL_SHORT : LIVE_TRACK_TTL_LONG)
+type LiveTrack = {
+  id: string; name: string; nx: number; ny: number; nw: number; nh: number
+  bbox: BoundingBox; firstVideoSec: number; lastVideoSec: number
+}
+const liveCounts = ref<Record<string, number>>({})
+const liveTracks = ref<LiveTrack[]>([])
+let nextTrackId = 1
+
+function resetLiveCounts() {
+  liveTracks.value = []
+  nextTrackId = 1
+  liveCounts.value = {}
+}
+
+// 九宫格分区：与外墙巡检同口径，用于说明「第几块」。
+const ZONE_ROWS = ['上部', '中部', '下部']
+const ZONE_COLS = ['左侧', '中央', '右侧']
+function zoneOf(track: LiveTrack): string {
+  return ZONE_ROWS[Math.min(2, Math.floor(track.ny * 3))] + ZONE_COLS[Math.min(2, Math.floor(track.nx * 3))]
+}
+// 最近检出的 3 个实时目标，按首次检出的视频时间倒序。
+const recentLiveTargets = computed(() => [...liveTracks.value]
+  .sort((a, b) => b.firstVideoSec - a.firstVideoSec)
+  .slice(0, 3)
+  .map(track => ({ ...track, zone: zoneOf(track) })))
+
+function boxIou(a: number[], b: number[]) {
+  const [ax1, ay1, ax2, ay2] = a
+  const [bx1, by1, bx2, by2] = b
+  const iw = Math.max(0, Math.min(ax2, bx2) - Math.max(ax1, bx1))
+  const ih = Math.max(0, Math.min(ay2, by2) - Math.max(ay1, by1))
+  const inter = iw * ih
+  if (!inter) return 0
+  const union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+  return union > 0 ? inter / union : 0
+}
+
+function accumulateLive(boxes: DetectionBox[], at: number) {
+  // 视频时间为准：暂停时 currentTime 不动，track 不会因墙钟流逝被误删。
+  const ttl = liveTtlSec.value
+  liveTracks.value = liveTracks.value.filter(track => at - track.lastVideoSec <= ttl)
+  const used = new Set<number>()
+  const detections = boxes.filter(det => validBbox(det.bbox))
+  for (const det of [...detections].sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0))) {
+    const [x1, y1, x2, y2] = det.bbox
+    const nx = (x1 + x2) / 2
+    const ny = (y1 + y2) / 2
+    const nw = x2 - x1
+    const nh = y2 - y1
+    let bestIndex = -1
+    let bestScore = -Infinity
+    liveTracks.value.forEach((track, index) => {
+      if (track.name !== det.class_name || used.has(index)) return
+      const iou = boxIou(det.bbox, track.bbox)
+      // 归一化中心距：与分辨率、缩放无关；sizeRef 用归一化框尺寸。
+      const dist = Math.hypot(nx - track.nx, ny - track.ny)
+      const sizeRef = Math.max(0.03, nw, nh, track.nw, track.nh)
+      if (iou < 0.10 && dist > sizeRef * 0.9) return
+      const score = iou * 3 - dist / sizeRef - (at - track.lastVideoSec) * 0.01
+      if (score > bestScore) { bestScore = score; bestIndex = index }
+    })
+    if (bestIndex >= 0) {
+      used.add(bestIndex)
+      const track = liveTracks.value[bestIndex]
+      track.nx = nx; track.ny = ny; track.nw = nw; track.nh = nh
+      track.bbox = det.bbox; track.lastVideoSec = at
+      det.trackId = track.id                       // 回灌给画框，同 ID 显示同一编号
+    } else {
+      const id = 'T' + nextTrackId++
+      liveTracks.value.push({ id, name: det.class_name, nx, ny, nw, nh, bbox: det.bbox, firstVideoSec: at, lastVideoSec: at })
+      det.trackId = id
+      liveCounts.value = { ...liveCounts.value, [det.class_name]: (liveCounts.value[det.class_name] || 0) + 1 }
+    }
+  }
+}
+
+const liveTotal = computed(() => Object.values(liveCounts.value).reduce((sum, value) => sum + value, 0))
+// 记录口径按整段检测写库的缺陷记录统计，排除已标为误报的记录，与下方缺陷列表口径一致。
+const recordCounts = computed(() => {
+  const counts: Record<string, number> = {}
+  for (const defect of defects.value) {
+    if (defect.review_status === 'rejected') continue
+    counts[defect.class_name] = (counts[defect.class_name] || 0) + 1
+  }
+  return counts
+})
+const recordTotal = computed(() => Object.values(recordCounts.value).reduce((sum, value) => sum + value, 0))
+// 两种口径并列展示，由用户显式切换，避免「这个数到底是实时还是记录」的误读。
+// 默认看记录（打开任务就有意义），一旦开始播放并检出了新目标，自动切到实时。
+const barMode = ref<'live' | 'record'>('record')
+watch(liveTotal, (total, previous) => {
+  if (total > 0 && previous === 0) barMode.value = 'live'
+})
+const barCounts = computed(() => barMode.value === 'live' ? liveCounts.value : recordCounts.value)
+const barHint = computed(() => {
+  if (task.value?.status === 'running') return '整段检测进行中'
+  return barMode.value === 'live' ? '本次播放累计' : '整段检测结果'
 })
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -199,6 +316,8 @@ async function chooseTask(id: string) {
   videoTime.value = 0
   videoDuration.value = 0
   clearPreview()
+  resetLiveCounts()
+  barMode.value = 'record'
   frames.value = []
   legacy.value = []
   defects.value = []
@@ -292,24 +411,33 @@ function jump(item: Defect) {
 }
 function clearPreview() {
   ++previewRevision
+  scanAbort?.abort()
+  scanAbort = undefined
   preview.value = null
-  lastPreviewSecond = -1
 }
 function updateTime() {
   syncTime()
-  const element = video.value
-  if (!autoDetect.value || playback.value || !canPreview.value || !element || element.paused || element.seeking) return
-  const second = Math.floor(videoTime.value)
-  if (second === lastPreviewSecond) return
-  lastPreviewSecond = second
-  void identifyFrame(true)
 }
-async function identifyFrame(automatic = false) {
+function onSeeked() {
+  syncTime()
+  // 拖回开头视为重播：实时累计清零，否则同一段视频看两遍数字会翻倍
+  if (videoTime.value < 1) resetLiveCounts()
+  if (playing.value) void scanFrame()
+}
+// 实时抽帧检测：对齐外墙巡检——播放中每 100 ms 触发一次（上一帧没回来就跳过），
+// 跨帧去重累计在 accumulateLive 里完成。
+// 整段检测进行中后端会拒绝预览推理（409），此时暂停抽帧，改由整段检测的逐帧结果画框。
+async function scanFrame(manual = false) {
   const element = video.value
-  if (!canPreview.value || !element || !element.videoWidth || element.readyState < 2 || element.seeking) return
+  if (scanBusy.value || !element || !element.videoWidth || element.readyState < 2 || element.seeking) return
+  if (!liveEnabled.value) return
+  if (!manual && (!autoDetect.value || element.paused)) return
   const revision = previewRevision
   const time = element.currentTime
-  previewing.value = true
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), 2500)
+  scanAbort = controller
+  scanBusy.value = true
   try {
     const scale = Math.min(1, 640 / Math.max(element.videoWidth, element.videoHeight))
     const canvas = document.createElement('canvas')
@@ -324,19 +452,33 @@ async function identifyFrame(automatic = false) {
     const body = new FormData()
     body.set('image', image, 'frame.jpg')
     body.set('confidence', String(confidence.value))
-    const data = await request<{ boxes: DetectionBox[] }>('/detect-frame', { method: 'POST', body })
+    const data = await request<{ boxes: DetectionBox[] }>('/detect-frame', { method: 'POST', body, signal: controller.signal })
     if (revision === previewRevision && element === video.value && Math.abs(element.currentTime - time) <= 1) {
       preview.value = { time, boxes: data.boxes }
-      errorMessage.value = ''
-      if (!automatic) note.value = data.boxes.length ? '已识别当前画面。' : '当前画面未发现缺陷。'
+      accumulateLive(preview.value.boxes, time)
+      if (manual) {
+        errorMessage.value = ''
+        note.value = data.boxes.length ? '已识别当前画面。' : '当前画面未发现缺陷。'
+      }
     }
   } catch (error) {
-    if (revision === previewRevision) {
+    if (revision !== previewRevision) return
+    if (manual) {
       preview.value = null
-      errorMessage.value = errorText(error)
+      errorMessage.value = error instanceof DOMException && error.name === 'AbortError'
+        ? '识别超时，请稍后重试。' : errorText(error)
     }
-  } finally { previewing.value = false }
+  } finally {
+    window.clearTimeout(timer)
+    if (scanAbort === controller) scanAbort = undefined
+    scanBusy.value = false
+  }
 }
+watch([confidence, () => task.value?.id, () => model.value.name], () => {
+  clearPreview()
+  resetLiveCounts()
+  barMode.value = 'record'
+})
 function failVideo() {
   playing.value = false
   videoDuration.value = 0
@@ -399,6 +541,8 @@ async function startAnalysis() {
   const token = selection
   busy.value = 'analysis'
   clearPreview()
+  resetLiveCounts()
+  barMode.value = 'record'
   errorMessage.value = ''
   note.value = ''
   try {
@@ -427,6 +571,7 @@ onMounted(async () => {
   resizeObserver = new ResizeObserver(updateVideoBox)
   if (videoStage.value) resizeObserver.observe(videoStage.value)
   document.addEventListener('fullscreenchange', updateFullscreen)
+  scanTimer = window.setInterval(() => { void scanFrame() }, 100)
   const results = await Promise.allSettled([loadTasks(), request<typeof model.value>('/model')])
   loadingTasks.value = false
   if (results[1].status === 'fulfilled') model.value = results[1].value
@@ -436,6 +581,7 @@ onMounted(async () => {
 })
 onUnmounted(() => {
   ++selection
+  if (scanTimer) clearInterval(scanTimer)
   clearPreview()
   if (poll) clearTimeout(poll)
   resizeObserver?.disconnect()
@@ -452,39 +598,38 @@ onUnmounted(() => {
     </template>
 
     <div ref="videoStage" class="infra-video roof-video-stage">
-      <DetectionVideoFrame label="巡检录像" :status="previewing ? '正在识别' : playing ? '播放中' : '已暂停'"
+      <DetectionVideoFrame label="巡检录像"
+        :status="task?.status === 'running' ? '整段检测中' : playing ? (scanBusy ? '实时检测中' : '播放中') : '已暂停'"
         :playing="playing" :disabled="!videoDuration" :current-time="videoTime" :duration="videoDuration" :empty="!task?.video_url"
         :empty-text="loadingTasks ? '正在加载任务…' : '上传巡检录像，或从右上角打开历史任务。'"
         @toggle="togglePlay" @replay="replay" @seek="seekFromControl">
         <video v-if="task?.video_url" :key="task.id" ref="video" :src="webPath(task.video_url)"
           muted playsinline preload="auto" aria-label="屋顶巡检录像" @loadedmetadata="loadVideoMetadata" @resize="updateVideoBox"
-          @play="playing = true; activeDefectId = ''; updateTime()" @pause="playing = false" @ended="playing = false"
-          @timeupdate="updateTime" @seeking="clearPreview(); syncTime()" @seeked="updateTime" @error="failVideo" />
+          @play="playing = true; activeDefectId = ''; updateTime(); void scanFrame()" @pause="playing = false" @ended="playing = false"
+          @timeupdate="updateTime" @seeking="clearPreview(); syncTime()" @seeked="onSeeked" @error="failVideo" />
       </DetectionVideoFrame>
       <button v-if="task?.video_url && fullscreenAvailable" type="button" class="roof-fullscreen"
         :aria-label="videoFullscreen ? '退出全屏' : '全屏播放'" :title="videoFullscreen ? '退出全屏' : '全屏播放'"
         @click="toggleVideoFullscreen">
         <component :is="videoFullscreen ? Minimize : Maximize" :size="18" />
       </button>
-      <div v-if="box.width && displayedBoxes.length" class="roof-video-overlay" aria-hidden="true"
+      <div v-if="box.width" class="roof-video-overlay" aria-hidden="true"
         :style="{ left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px' }">
-        <div v-for="(item, index) in displayedBoxes" :key="index" class="roof-video-box" :style="{
-          left: (item.bbox[0] * 100) + '%', top: (item.bbox[1] * 100) + '%',
-          width: ((item.bbox[2] - item.bbox[0]) * 100) + '%', height: ((item.bbox[3] - item.bbox[1]) * 100) + '%'
-        }"><span>{{ item.class_name }}<template v-if="item.confidence !== undefined"> {{ Math.round(item.confidence * 100) }}%</template></span></div>
+        <RoofDetectionOverlay :boxes="overlayBoxes" :width="box.width" :height="box.height" />
       </div>
     </div>
     <section class="infra-panel roof-tools" aria-label="视频检测">
       <div><strong>{{ model.ready ? '模型已就绪' : model.message }}</strong><small v-if="model.ready">{{ model.name }}</small></div>
-      <label>识别阈值
-        <select v-model.number="confidence" class="infra-input" :disabled="task?.status === 'running'">
-          <option :value="0.2">20%</option><option :value="0.3">30%</option><option :value="0.45">45%</option><option :value="0.6">60%</option>
-        </select>
+      <label class="roof-threshold">识别阈值 {{ Math.round(confidence * 100) }}%
+        <input v-model.number="confidence" type="range" min="0.05" max="0.95" step="0.05"
+          :disabled="task?.status === 'running'" aria-label="识别阈值" />
       </label>
-      <button class="infra-button" :disabled="!canPreview" @click="identifyFrame()">识别当前画面</button>
-      <label><input v-model="autoDetect" type="checkbox" @change="clearPreview" /> 播放时自动识别</label>
-      <button class="infra-button infra-button--primary" :disabled="!task?.video_url || !model.ready || !!busy || previewing || task.status === 'running'" @click="startAnalysis"><ScanLine :size="16" />{{ task?.status === 'completed' ? '重新检测整段' : '整段检测' }}</button>
-      <p v-if="targetCounts.length" class="roof-feedback infra-muted">画面目标 <span v-for="[label, count] in targetCounts" :key="label">{{ label }} {{ count }} 个</span></p>
+      <button class="infra-button" :disabled="!canPreview" @click="scanFrame(true)">识别当前画面</button>
+      <label><input v-model="autoDetect" type="checkbox" @change="clearPreview" /> 播放时实时检测</label>
+      <button class="infra-button infra-button--primary" :disabled="!task?.video_url || !model.ready || !!busy || task.status === 'running'" @click="startAnalysis"><ScanLine :size="16" />{{ task?.status === 'completed' ? '重新检测整段' : '整段检测' }}</button>
+      <p v-if="preview" class="roof-feedback infra-muted">
+        本帧疑似 {{ preview.boxes.length }} 处<template v-if="preview.boxes.length">（<span v-for="item in preview.boxes" :key="item.trackId || item.class_name" :style="{ color: roofKindColor(item.class_name) }">{{ item.trackId ? item.trackId + ' ' : '' }}{{ roofKindLabel(item.class_name) }}{{ item.confidence !== undefined ? ' ' + Math.round(item.confidence * 100) + '%' : '' }}</span>）</template>
+      </p>
       <p v-if="task?.status === 'running'" class="roof-feedback" role="status"><progress :value="task.progress" max="100" /> 检测进度 {{ task.progress }}%</p>
       <p v-if="errorMessage || task?.error" class="roof-feedback infra-warning" role="alert">{{ errorMessage || task?.error }}</p>
       <p v-else-if="note" class="roof-feedback infra-message" role="status">{{ note }}</p>
@@ -506,6 +651,25 @@ onUnmounted(() => {
         </section>
         <section class="roof-records" aria-labelledby="roof-records-title">
           <h2 id="roof-records-title">屋面缺陷</h2>
+          <RoofKindBar :counts="barCounts" title="缺陷类别分布" :hint="barHint">
+            <template #tools>
+              <div class="roof-kind-toggle" role="group" aria-label="统计口径">
+                <button type="button" :class="{ active: barMode === 'live' }" :disabled="liveTotal === 0"
+                  :title="liveTotal === 0 ? '播放视频后开始累计' : '本次播放累计'"
+                  @click="barMode = 'live'">实时 {{ liveTotal }}</button>
+                <button type="button" :class="{ active: barMode === 'record' }" title="整段检测结果"
+                  @click="barMode = 'record'">记录 {{ recordTotal }}</button>
+              </div>
+              <button v-if="barMode === 'live' && liveTotal > 0" type="button" class="roof-kind-reset"
+                title="清零后重新累计" @click="resetLiveCounts">重置</button>
+            </template>
+          </RoofKindBar>
+          <p v-if="barMode === 'live' && recentLiveTargets.length" class="roof-live-targets infra-muted">
+            本次播放最近检出
+            <span v-for="item in recentLiveTargets" :key="item.id">
+              <i :style="{ background: roofKindColor(item.name) }" aria-hidden="true" />{{ item.id }} {{ roofKindLabel(item.name) }} · {{ formatVideoTime(item.firstVideoSec * 1000) }} · {{ item.zone }}
+            </span>
+          </p>
           <div class="infra-metrics">
             <div><strong>{{ counts.pending }}</strong>待复核</div>
             <div><strong>{{ counts.confirmed }}</strong>已确认</div>
@@ -608,6 +772,16 @@ onUnmounted(() => {
   cursor: pointer;
 }
 .roof-video-overlay { position: absolute; z-index: 1; pointer-events: none; }
-.roof-video-box { position: absolute; border: 2px solid #39d5ab; }
-.roof-video-box span { position: absolute; top: 0; left: 0; color: #10251d; background: #8ff6d2; white-space: nowrap; font-weight: 700; padding: 1px 5px; }
+.roof-threshold { flex-direction: column; align-items: flex-start; gap: 2px; }
+.roof-threshold input[type='range'] { width: 150px; accent-color: var(--accent); }
+.roof-kind-toggle { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.roof-kind-toggle button { border: 0; background: #fff; color: var(--muted); font: inherit; font-size: 12px; padding: 3px 8px; cursor: pointer; }
+.roof-kind-toggle button + button { border-left: 1px solid var(--border); }
+.roof-kind-toggle button.active { background: var(--accent-bg); color: var(--accent); font-weight: 700; }
+.roof-kind-toggle button:disabled { opacity: .5; cursor: default; }
+.roof-kind-reset { border: 1px solid var(--border); border-radius: 6px; background: #fff; color: var(--muted); font: inherit; font-size: 12px; padding: 3px 8px; cursor: pointer; }
+.roof-kind-reset:hover { border-color: var(--accent); color: var(--accent); }
+.roof-live-targets { margin: 0; font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.roof-live-targets span { display: inline-flex; align-items: center; gap: 4px; }
+.roof-live-targets i { width: 7px; height: 7px; border-radius: 999px; display: inline-block; }
 </style>
