@@ -113,6 +113,8 @@ location ^~ /uav/ {
 
 **屋顶权重具体落点**：分类选 `roof-model`，**子目录留空**，传 `.pt` 或 `.onnx`。系统按格式自动保存为 `roof-best.pt` / `roof-best.onnx`，**不需要手动改名**，落在容器内 `/data/uav-inspection-backend/roofapp/`（即宿主卷 `uav-data` 里对应路径）。
 
+**屋顶权重下载**：仓库不跟踪权重，但已放在 GitHub Release 附件里——[`roof-weights-20261215`](https://github.com/HangShu001/uav-inspection/releases/tag/roof-weights-20261215)，含 `roof-best.onnx`（10.6 MB，免 torch，推荐）与 `roof-best.pt`（5.5 MB），下载后按上面的分类上传即可。
+
 **数字玫瑰园点云（`/uav/rose-digital`）**：该页面复用绿化面积测量的点云，需要数据卷里已有下面两项，缺任一项页面会提示「这块地的点云暂时无法加载」：
 
 | 卷内路径 | 内容 | 素材上传分类（子目录） |
