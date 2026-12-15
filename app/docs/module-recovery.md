@@ -100,6 +100,8 @@ Dockerfile 默认前端基路径已与 Compose 的 `/uav` 一致。根路径部�
   `02-data/uav-inspection-backend/roofapp/` 的 `roof-best.pt` 或 `roof-best.onnx`。
   ONNX 使用 640 输入、关闭内置 NMS 的 YOLO 检测导出。模型若包含类别名称，页面会显示原名称。
   历史报告使用相同任务编号，原有 `defects.json`、`telemetry.json` 和 `report.html` 仍可回放。
+  训练脚本见 `app/uav-inspection-backend/roofapp/tools/train_roof_models.py`（说明见同目录 `README.md`）；
+  数据集与 `data.yaml` 不随仓库分发。
 - 病虫害现使用玉米单株与密植离线包，提供 1/2/3 株场景及三种方式的九组仿真回放、
   照片与检测标记、指标、对比及 JSON 下载。素材随前端分发，无需视频、训练权重或旧模拟 Agent。
   原有 `pest-data` 分类、旧接口与任务工具仅作为兼容保留，不再由 `/pest` 使用。
