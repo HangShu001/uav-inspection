@@ -10,7 +10,7 @@ router = APIRouter()
 @router.get("/vedio", summary="获取病虫害巡检视频文件")
 async def get_video_stream(route_id: str | None = Query(default=None)):
     file_path = resolve_video_path(route_id)
-    if not os.path.exists(file_path):
+    if not os.path.isfile(file_path):
         raise HTTPException(status_code=404, detail="Video file not found")
 
     return FileResponse(file_path, media_type="video/mp4", filename=os.path.basename(file_path))
