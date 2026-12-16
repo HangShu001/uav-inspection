@@ -128,7 +128,7 @@ location ^~ /uav/ {
 
 ## 7. 已知状态（不是故障，别当 bug 追）
 
-- **屋顶巡检模块当前没有任何权重**。仓库从未包含 `roof-best.pt` / `roof-best.onnx`（训练脚本见 `app/uav-inspection-backend/roofapp/tools/train_roof_models.py`，数据集与权重不随仓库分发）。
+- **屋顶巡检模块当前没有任何权重**。仓库从未包含 `roof-best.pt` / `roof-best.onnx`（训练工具与 v5 训练配方见 `app/uav-inspection-backend/roofapp/tools/README.md`，数据集与权重不随仓库分发，权重放在 GitHub Release）。
   因此部署后打开 `/roof` 会看到：
   ```json
   {"ready":false,"name":"","message":"请添加屋顶巡检模型。"}
