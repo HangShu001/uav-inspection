@@ -171,7 +171,7 @@ def _select_frame_provider(route_id: Optional[str] = None) -> FrameProvider:
         return directory_provider
 
     video_path = resolve_video_path(route_id)
-    if os.path.exists(video_path):
+    if os.path.isfile(video_path):
         provider = Mp4FrameProvider(video_path)
         if provider.cv2:
             return provider
